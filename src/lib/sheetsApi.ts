@@ -249,6 +249,33 @@ export async function batchUpdateValues(
   });
 }
 
+/**
+ * Batch read multiple ranges with a single API call using values:batchGet.
+ * Dramatically reduces quota usage compared to N separate readTab calls.
+ * Returns list of {range, values} in the order (or as) returned by the API.
+ */
+export async function batchGetValues(
+  sheetId: string,
+  ranges: readonly string[],
+  token: string,
+): Promise<Array<{ range: string; values: RawRow[] }>> {
+  if (ranges.length === 0) return [];
+  const params = ranges.map((r) => `ranges=${encodeURIComponent(r)}`).join('&');
+  const url = `${SHEETS_API_BASE}/${sheetId}/values:batchGet?${params}`;
+  const data = await sheetsFetch<{ valueRanges?: Array<{ range?: string; values?: RawRow[] }> }>(url, token);
+  return (data.valueRanges ?? []).map((vr) => ({
+    range: vr.range ?? '',
+    values: vr.values ?? [],
+  }));
+}
+
+/** Helper to extract a tab name from a returned range string like "'jocelyn-vandertuin'!A:G" or "Tab!A1". */
+function extractTabFromRange(rangeStr: string): string {
+  // Handles optional quotes around tab name
+  const m = /^'?([^'!]*)'?!/.exec(rangeStr) || /^([^!]+)!/.exec(rangeStr);
+  return m ? (m[1] ?? '') : '';
+}
+
 // ============================================================
 // Config tab (employee registry)
 // ============================================================
@@ -358,6 +385,150 @@ export async function updateEmployee(
   );
 }
 
+/**
+ * Rename the title of an existing sheet tab.
+ * Throws if the old tab cannot be found.
+ */
+async function renameSheetTab(
+  sheetId: string,
+  oldTitle: string,
+  newTitle: string,
+  token: string,
+): Promise<void> {
+  const props = await listSheetProperties(sheetId, token);
+  const sheet = props.sheets?.find((s) => s.properties?.title === oldTitle);
+  const numericSheetId = sheet?.properties?.sheetId;
+  if (numericSheetId === undefined) {
+    throw new SheetsApiError(404, `Tab not found for rename: ${oldTitle}`);
+  }
+  await sheetsFetch(`${SHEETS_API_BASE}/${sheetId}:batchUpdate`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      requests: [
+        {
+          updateSheetProperties: {
+            properties: { sheetId: numericSheetId, title: newTitle },
+            fields: 'title',
+          },
+        },
+      ],
+    }),
+  });
+}
+
+const TAB_NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
+
+/**
+ * Rename an employee (or just update their displayName).
+ *
+ * - If newTabName differs from oldTabName, renames the Google Sheet tab AND
+ *   updates the tabName key in _Config.
+ * - Always updates displayName in _Config.
+ * - Gracefully handles the case where the tab was already renamed outside the
+ *   app (repairs the _Config pointer).
+ *
+ * IMPORTANT: after calling this, the caller must refresh employees and call
+ * initOrRebuildDashboardTab because _AllSlots stacking formulas reference
+ * tab titles by name.
+ */
+export async function renameEmployee(
+  sheetId: string,
+  oldTabName: string,
+  newTabName: string,
+  newDisplayName: string,
+  token: string,
+): Promise<Employee> {
+  const trimmedNewTab = String(newTabName ?? '').trim();
+  const trimmedDisplay = String(newDisplayName ?? '').trim();
+
+  if (!TAB_NAME_RE.test(trimmedNewTab)) {
+    throw new SheetsApiError(
+      400,
+      `tabName must be lowercase a-z0-9 + hyphens, start with alnum, ≤ 63 chars (got: "${trimmedNewTab}")`,
+    );
+  }
+  if (!trimmedDisplay) {
+    throw new SheetsApiError(400, 'displayName is required');
+  }
+
+  // Read _Config once for both employee list and row index (saves a read request).
+  const configRows = await readTab(sheetId, CONFIG_TAB_NAME, token, CONFIG_RANGE);
+  const currentEmployees: Employee[] = (configRows.length > 1 ? configRows.slice(1) : [])
+    .map((row, i) => rowToEmployee(row, i + 2))
+    .filter((e): e is Employee => e !== null)
+    .sort((a, b) => a.sortOrder - b.sortOrder);
+
+  const found = currentEmployees.find((e) => e.tabName === oldTabName);
+  if (!found) {
+    throw new SheetsApiError(404, `Employee not found in _Config: ${oldTabName}`);
+  }
+
+  const otherTabNames = currentEmployees
+    .filter((e) => e.tabName !== oldTabName)
+    .map((e) => e.tabName);
+  if (otherTabNames.includes(trimmedNewTab)) {
+    throw new SheetsApiError(409, `Employee already exists: ${trimmedNewTab}`);
+  }
+
+  if (trimmedNewTab !== oldTabName) {
+    const props = await listSheetProperties(sheetId, token);
+    const hasOld = (props.sheets ?? []).some((s) => s.properties?.title === oldTabName);
+    const hasNew = (props.sheets ?? []).some((s) => s.properties?.title === trimmedNewTab);
+
+    if (hasNew && hasOld) {
+      throw new SheetsApiError(
+        409,
+        `Both "${oldTabName}" and "${trimmedNewTab}" tabs exist. Resolve manually in the Google Sheet.`,
+      );
+    }
+    if (!hasOld && !hasNew) {
+      throw new SheetsApiError(404, `Neither tab "${oldTabName}" nor "${trimmedNewTab}" exists`);
+    }
+    if (hasNew && !hasOld) {
+      // Tab was already renamed outside the app (or by prior partial edit). Repair _Config only.
+    } else if (!hasNew && hasOld) {
+      await renameSheetTab(sheetId, oldTabName, trimmedNewTab, token);
+    }
+  }
+
+  // Use the configRows we already read to find the physical row index (1-based) for the update.
+  // (No extra readTab.)
+  let rowIndex: number | null = null;
+  for (let i = 1; i < configRows.length; i++) {
+    const row = configRows[i];
+    if (row && row[0] === oldTabName) {
+      rowIndex = i + 1;
+      break;
+    }
+  }
+  if (rowIndex === null) {
+    throw new SheetsApiError(404, `Employee row not found in _Config during rename: ${oldTabName}`);
+  }
+
+  await updateRow(
+    sheetId,
+    CONFIG_TAB_NAME,
+    rowIndex,
+    [
+      trimmedNewTab,
+      trimmedDisplay,
+      found.active ? 'TRUE' : 'FALSE',
+      found.color,
+      String(found.sortOrder),
+    ],
+    token,
+    `A${rowIndex}:E${rowIndex}`,
+  );
+
+  return {
+    tabName: trimmedNewTab,
+    displayName: trimmedDisplay,
+    active: found.active,
+    color: found.color,
+    sortOrder: found.sortOrder,
+  };
+}
+
 /** Rewrite the sortOrder column for all employees based on their index in the passed list. */
 export async function updateConfigOrder(
   sheetId: string,
@@ -406,6 +577,61 @@ export async function readEmployeeSlots(
     if (parsed) slots.push(parsed);
   }
   return slots;
+}
+
+/**
+ * Load slots for multiple employees using a SINGLE batchGet request.
+ * This is critical to stay under Sheets "Read requests per minute per user" quota
+ * when there are several active employees (the old Promise.all of individual reads
+ * would issue N separate read requests).
+ */
+export async function readEmployeeSlotsBatch(
+  sheetId: string,
+  tabNames: readonly string[],
+  token: string,
+): Promise<Map<string, Slot[]>> {
+  if (tabNames.length === 0) return new Map();
+  const rangeSpecs = tabNames.map((tab) => `${tab}!${EMPLOYEE_RANGE}`);
+  let batchResults: Array<{ range: string; values: RawRow[] }>;
+  try {
+    batchResults = await batchGetValues(sheetId, rangeSpecs, token);
+  } catch (err) {
+    // If batch fails (e.g. one bad tab), fall back to individual calls so at least
+    // some data loads and the UI is usable. This still burns quota but prevents total failure.
+    // In practice the callers should only pass valid tabs from getEmployees().
+    const map = new Map<string, Slot[]>();
+    for (const tab of tabNames) {
+      try {
+        map.set(tab, await readEmployeeSlots(sheetId, tab, token));
+      } catch {
+        map.set(tab, []);
+      }
+    }
+    return map;
+  }
+
+  const map = new Map<string, Slot[]>();
+  for (const { range, values } of batchResults) {
+    const tab = extractTabFromRange(range);
+    if (!tab || !tabNames.includes(tab)) continue;
+    if (values.length <= 1) {
+      map.set(tab, []);
+      continue;
+    }
+    const slots: Slot[] = [];
+    for (let i = 1; i < values.length; i++) {
+      const row = values[i];
+      if (!row) continue;
+      const parsed = rowToSlot(row, i + 1);
+      if (parsed) slots.push(parsed);
+    }
+    map.set(tab, slots);
+  }
+  // Ensure all requested tabs are present even if missing from response
+  for (const tab of tabNames) {
+    if (!map.has(tab)) map.set(tab, []);
+  }
+  return map;
 }
 
 function rowToSlot(row: RawRow, rowIndex: number): Slot | null {

@@ -16,7 +16,7 @@ import {
   verticalListSortingStrategy,
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { GripVertical, EyeOff, Eye } from 'lucide-react';
+import { GripVertical, EyeOff, Eye, Pencil } from 'lucide-react';
 import clsx from 'clsx';
 import type { Employee } from '@/types';
 
@@ -25,6 +25,7 @@ export type SettingsPanelProps = {
   onReorder: (orderedTabNames: string[]) => Promise<void>;
   onToggleActive: (tabName: string, active: boolean) => Promise<void>;
   onAddEmployee: () => void;
+  onEditEmployee?: (employee: Employee) => void;
 };
 
 export function SettingsPanel({
@@ -32,6 +33,7 @@ export function SettingsPanel({
   onReorder,
   onToggleActive,
   onAddEmployee,
+  onEditEmployee,
 }: SettingsPanelProps): JSX.Element {
   const [localOrder, setLocalOrder] = useState<Employee[]>(() => [...employees]);
   const [savingReorder, setSavingReorder] = useState(false);
@@ -99,6 +101,7 @@ export function SettingsPanel({
                   key={emp.tabName}
                   employee={emp}
                   onToggleActive={(next) => onToggleActive(emp.tabName, next)}
+                  onEdit={() => onEditEmployee?.(emp)}
                 />
               ))}
             </ul>
@@ -112,9 +115,11 @@ export function SettingsPanel({
 function SortableRow({
   employee,
   onToggleActive,
+  onEdit,
 }: {
   employee: Employee;
   onToggleActive: (next: boolean) => Promise<void>;
+  onEdit: () => void;
 }): JSX.Element {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: employee.tabName,
@@ -147,6 +152,15 @@ function SortableRow({
         <div className="font-medium truncate">{employee.displayName}</div>
         <div className="text-xs text-muted font-mono truncate">{employee.tabName}</div>
       </div>
+      <button
+        type="button"
+        onClick={onEdit}
+        title="Edit name / rename tab"
+        className="p-2 rounded-md border border-border bg-surface-2 hover:bg-border text-muted"
+        aria-label={`Edit ${employee.displayName}`}
+      >
+        <Pencil className="w-4 h-4" aria-hidden />
+      </button>
       <button
         type="button"
         onClick={() => void onToggleActive(!employee.active)}

@@ -5,10 +5,12 @@ import { useAuth } from '@/contexts/AuthContext';
 import { useSheet } from '@/contexts/SheetContext';
 import { useSheetRunner } from '@/hooks/useSheetData';
 import { AddEmployeeModal } from '@/components/ui/AddEmployeeModal';
+import { EditEmployeeModal } from '@/components/ui/EditEmployeeModal';
 import { SettingsPanel } from '@/components/ui/SettingsPanel';
 import {
   createEmployeeTab,
   initOrRebuildDashboardTab,
+  renameEmployee,
   updateConfigOrder,
   updateEmployee,
 } from '@/lib/sheetsApi';
@@ -45,6 +47,8 @@ export function SettingsPage(): JSX.Element {
   const [sheetIdDraft, setSheetIdDraft] = useState(sheetId);
   const [savingTz, setSavingTz] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
+  const [editOpen, setEditOpen] = useState(false);
+  const [editingEmployee, setEditingEmployee] = useState<Employee | null>(null);
   const [dashboardBusy, setDashboardBusy] = useState(false);
   const [creatingSheet, setCreatingSheet] = useState(false);
 
@@ -78,6 +82,26 @@ export function SettingsPage(): JSX.Element {
       color: '',
       sortOrder: nextSort,
     }]);
+  };
+
+  const handleEditEmployee = (emp: Employee): void => {
+    setEditingEmployee(emp);
+    setEditOpen(true);
+  };
+
+  const handleSaveEmployee = async (
+    oldTabName: string,
+    newTabName: string,
+    newDisplayName: string,
+  ): Promise<void> => {
+    const updated = await run((t) => renameEmployee(sheetId, oldTabName, newTabName, newDisplayName, t));
+    toast.success(`Updated ${updated.displayName}`);
+    await refreshEmployees();
+    // Rebuild dashboard (tab rename affects _AllSlots formulas)
+    const nextActive = employees
+      .map((e) => (e.tabName === oldTabName ? updated : e))
+      .filter((e) => e.active);
+    await syncDashboardTab(nextActive);
   };
 
   const handleReorder = async (orderedTabNames: string[]): Promise<void> => {
@@ -164,6 +188,7 @@ export function SettingsPage(): JSX.Element {
           onReorder={handleReorder}
           onToggleActive={handleToggleActive}
           onAddEmployee={() => setAddOpen(true)}
+          onEditEmployee={handleEditEmployee}
         />
       </div>
 
@@ -305,6 +330,17 @@ export function SettingsPage(): JSX.Element {
         open={addOpen}
         onClose={() => setAddOpen(false)}
         onCreate={handleCreateEmployee}
+        existing={employees}
+      />
+
+      <EditEmployeeModal
+        open={editOpen}
+        employee={editingEmployee}
+        onClose={() => {
+          setEditOpen(false);
+          setEditingEmployee(null);
+        }}
+        onSave={handleSaveEmployee}
         existing={employees}
       />
     </section>

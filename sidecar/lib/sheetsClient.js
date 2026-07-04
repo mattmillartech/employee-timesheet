@@ -501,3 +501,109 @@ export async function reorderEmployees(sheetId, orderedTabNames, token) {
   });
   return { applied };
 }
+
+/**
+ * Rename the title of a sheet tab (internal helper).
+ */
+async function renameSheetTab(sheetId, oldTitle, newTitle, token) {
+  const numeric = await getNumericSheetId(sheetId, oldTitle, token);
+  await sheetsFetch(`${SHEETS_API_BASE}/${sheetId}:batchUpdate`, token, {
+    method: 'POST',
+    body: JSON.stringify({
+      requests: [
+        {
+          updateSheetProperties: {
+            properties: { sheetId: numeric, title: newTitle },
+            fields: 'title',
+          },
+        },
+      ],
+    }),
+  });
+}
+
+const TAB_NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
+
+/**
+ * Rename employee (change tabName slug and/or displayName).
+ * Mirrors the frontend sheetsApi.ts renameEmployee.
+ * Supports "repair" when tab was manually renamed outside the app.
+ */
+export async function renameEmployee(sheetId, oldTabName, newTabName, newDisplayName, token) {
+  const trimmedNewTab = String(newTabName ?? '').trim();
+  const trimmedDisplay = String(newDisplayName ?? '').trim();
+
+  if (!TAB_NAME_RE.test(trimmedNewTab)) {
+    const err = new SheetsError(400, `tabName must be lowercase a-z0-9 + hyphens, start with alnum, ≤ 63 chars (got: "${trimmedNewTab}")`);
+    throw err;
+  }
+  if (!trimmedDisplay) {
+    throw new SheetsError(400, 'displayName is required');
+  }
+
+  const configRows = await getValues(sheetId, CONFIG_TAB, 'A:E', token);
+  const existing = readEmployees(configRows);
+  const found = existing.find((e) => e.tabName === oldTabName);
+  if (!found) {
+    throw new SheetsError(404, `Employee not found in _Config: ${oldTabName}`);
+  }
+
+  const otherTabs = existing.filter((e) => e.tabName !== oldTabName).map((e) => e.tabName);
+  if (otherTabs.includes(trimmedNewTab)) {
+    throw new SheetsError(409, `Employee already exists: ${trimmedNewTab}`);
+  }
+
+  if (trimmedNewTab !== oldTabName) {
+    const hasOld = await tabExists(sheetId, oldTabName, token);
+    // tabExists only checks title match; to check new without full list we peek via properties
+    const propsUrl = `${SHEETS_API_BASE}/${sheetId}?fields=sheets(properties(title))`;
+    const props = await sheetsFetch(propsUrl, token);
+    const hasNew = (props.sheets ?? []).some((s) => s.properties?.title === trimmedNewTab);
+
+    if (hasNew && hasOld) {
+      throw new SheetsError(409, `Both "${oldTabName}" and "${trimmedNewTab}" tabs exist. Resolve manually.`);
+    }
+    if (!hasOld && !hasNew) {
+      throw new SheetsError(404, `Neither tab exists`);
+    }
+    if (hasNew && !hasOld) {
+      // repair mode: tab title already updated outside, just fix _Config
+    } else if (hasOld && !hasNew) {
+      await renameSheetTab(sheetId, oldTabName, trimmedNewTab, token);
+    }
+  }
+
+  // Update _Config row (lookup by old, write new tab+display + preserve rest)
+  // Re-read to get current rowIndex (in case)
+  const rows2 = await getValues(sheetId, CONFIG_TAB, 'A:E', token);
+  const existing2 = readEmployees(rows2);
+  const targetRow = existing2.find((e) => e.tabName === oldTabName);
+  if (!targetRow) {
+    throw new SheetsError(404, `Employee row disappeared during rename: ${oldTabName}`);
+  }
+
+  await sheetsFetch(
+    `${SHEETS_API_BASE}/${sheetId}/values/${encodeRange(CONFIG_TAB, `A${targetRow.rowIndex}:E${targetRow.rowIndex}`)}?valueInputOption=USER_ENTERED`,
+    token,
+    {
+      method: 'PUT',
+      body: JSON.stringify({
+        values: [[
+          trimmedNewTab,
+          trimmedDisplay,
+          targetRow.active ? 'TRUE' : 'FALSE',
+          targetRow.color,
+          String(targetRow.sortOrder),
+        ]],
+      }),
+    },
+  );
+
+  return {
+    tabName: trimmedNewTab,
+    displayName: trimmedDisplay,
+    active: targetRow.active,
+    color: targetRow.color,
+    sortOrder: targetRow.sortOrder,
+  };
+}

@@ -20,6 +20,7 @@ import {
   listEmployees,
   listWeekStarts,
   readSlotsInWeek,
+  renameEmployee,
   reorderEmployees,
   updateEmployee,
   upsertSlots,
@@ -128,6 +129,13 @@ const EmployeeCreateInput = z.object({
 
 const EmployeePatchInput = z
   .object({
+    tabName: z
+      .string()
+      .regex(
+        /^[a-z0-9][a-z0-9-]{0,62}$/,
+        'tabName must be lowercase a-z0-9 + hyphens, start with alnum, ≤ 63 chars',
+      )
+      .optional(),
     active: z.boolean().optional(),
     displayName: z.string().min(1).max(120).optional(),
     color: z.string().optional(),
@@ -135,11 +143,12 @@ const EmployeePatchInput = z
   })
   .refine(
     (p) =>
+      p.tabName !== undefined ||
       p.active !== undefined ||
       p.displayName !== undefined ||
       p.color !== undefined ||
       p.sortOrder !== undefined,
-    { message: 'patch must include at least one of: active, displayName, color, sortOrder' },
+    { message: 'patch must include at least one of: tabName, active, displayName, color, sortOrder' },
   );
 
 const ReorderInput = z.object({
@@ -193,9 +202,18 @@ app.patch('/api/employees/:tabName', async (req, res) => {
         .status(400)
         .json({ error: 'invalid_body', issues: parsed.error.issues });
     }
-    const updated = await mutexFor(`${sheetId}:_Config`).runExclusive(() =>
-      updateEmployee(sheetId, tabName, parsed.data, req.accessToken),
-    );
+    const patch = parsed.data;
+    const updated = await mutexFor(`${sheetId}:_Config`).runExclusive(async () => {
+      if (patch.tabName && patch.tabName !== tabName) {
+        // rename path — if displayName not supplied in this patch, keep existing
+        const currentList = await listEmployees(sheetId, req.accessToken);
+        const curr = currentList.find((e) => e.tabName === tabName);
+        const keepDisplay = patch.displayName ?? (curr ? curr.displayName : '');
+        return renameEmployee(sheetId, tabName, patch.tabName, keepDisplay, req.accessToken);
+      }
+      // fall back to regular update (displayName is also accepted here for non-rename edits)
+      return updateEmployee(sheetId, tabName, patch, req.accessToken);
+    });
     res.json(updated);
   } catch (err) {
     sendError(res, err);

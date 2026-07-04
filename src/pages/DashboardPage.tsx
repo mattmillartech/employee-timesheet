@@ -11,7 +11,7 @@ import { DashboardExport } from '@/components/dashboard/DashboardExport';
 import { aggregate } from '@/lib/dashboardAggregator';
 import {
   initOrRebuildDashboardTab,
-  readEmployeeSlots,
+  readEmployeeSlotsBatch,
 } from '@/lib/sheetsApi';
 import { nowInTimezone, shiftRange } from '@/lib/dateUtils';
 import type { DashboardScope, RangeKind, Slot } from '@/types';
@@ -46,14 +46,12 @@ export function DashboardPage(): JSX.Element {
     setLoading(true);
     setLoadError(null);
     try {
-      const results = await Promise.all(
-        employeesToLoad.map(async (e) => {
-          const slots = await run((t) => readEmployeeSlots(sheetId, e.tabName, t));
-          return [e.tabName, slots] as const;
-        }),
+      // Use batch read for all requested employees in ONE Sheets read request.
+      // This is the key change to avoid "Read requests per minute per user" quota exhaustion
+      // when there are multiple active employees (the previous per-employee map would issue N requests).
+      const map = await run((t) =>
+        readEmployeeSlotsBatch(sheetId, employeesToLoad.map((e) => e.tabName), t),
       );
-      const map = new Map<string, Slot[]>();
-      for (const [tab, slots] of results) map.set(tab, slots);
       setSlotsByEmployee(map);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : String(err));
