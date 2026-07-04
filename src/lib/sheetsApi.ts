@@ -200,6 +200,7 @@ export async function appendRows(
     method: 'POST',
     body: JSON.stringify({ values: rows }),
   });
+  bustCacheForTab(sheetId, tabName);
 }
 
 export async function updateRow(
@@ -218,6 +219,7 @@ export async function updateRow(
     method: 'PUT',
     body: JSON.stringify({ values: [row] }),
   });
+  bustCacheForTab(sheetId, tabName);
 }
 
 /**
@@ -282,6 +284,14 @@ export async function batchUpdateValues(
       data: entries.map((e) => ({ range: e.range, values: e.values })),
     }),
   });
+  // Best effort bust for any tabs mentioned
+  for (const e of entries) {
+    const parts = e.range.split('!');
+    const tab = (parts[0] || '').replace(/'/g, '');
+    if (tab && tab !== CONFIG_TAB_NAME && tab !== SETTINGS_TAB_NAME) {
+      bustCacheForTab(sheetId, tab);
+    }
+  }
 }
 
 /**
@@ -391,6 +401,7 @@ export async function createEmployeeTab(
     token,
     CONFIG_RANGE,
   );
+  bustCacheForSheet(sheetId);
 }
 
 export async function updateEmployee(
@@ -424,6 +435,7 @@ export async function updateEmployee(
     token,
     `A${rowIndex}:E${rowIndex}`,
   );
+  bustCacheForSheet(sheetId);
 }
 
 /**
@@ -561,6 +573,7 @@ export async function renameEmployee(
     `A${rowIndex}:E${rowIndex}`,
   );
 
+  bustCacheForSheet(sheetId);
   return {
     tabName: trimmedNewTab,
     displayName: trimmedDisplay,
