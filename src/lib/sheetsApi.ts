@@ -29,6 +29,41 @@ export class SheetsApiError extends Error {
   }
 }
 
+// Simple in-memory read cache to reduce Sheets API read quota pressure.
+// 30s TTL is aggressive enough for UI while protecting against rapid re-renders
+// and concurrent component mounts. Writes/mutations explicitly bust relevant keys.
+const READ_CACHE_TTL_MS = 30_000;
+const readCache = new Map<string, { data: unknown; expiresAt: number }>();
+
+function cacheKey(...parts: (string | number | undefined)[]): string {
+  return parts.map((p) => String(p ?? '')).join('::');
+}
+
+function getFromCache<T>(key: string): T | undefined {
+  const hit = readCache.get(key);
+  if (hit && hit.expiresAt > Date.now()) {
+    return hit.data as T;
+  }
+  if (hit) readCache.delete(key);
+  return undefined;
+}
+
+function setInCache(key: string, data: unknown): void {
+  readCache.set(key, { data, expiresAt: Date.now() + READ_CACHE_TTL_MS });
+}
+
+function bustCacheForSheet(sheetId: string): void {
+  for (const k of Array.from(readCache.keys())) {
+    if (k.includes(sheetId)) readCache.delete(k);
+  }
+}
+
+function bustCacheForTab(sheetId: string, tabName: string): void {
+  for (const k of Array.from(readCache.keys())) {
+    if (k.includes(sheetId) && k.includes(tabName)) readCache.delete(k);
+  }
+}
+
 /**
  * Lightweight fetch wrapper used by every Sheets call.
  * The 401-retry behavior is layered in AuthContext via `useSheetData` — this
@@ -281,13 +316,19 @@ function extractTabFromRange(rangeStr: string): string {
 // ============================================================
 
 export async function getEmployees(sheetId: string, token: string): Promise<Employee[]> {
+  const key = cacheKey('employees', sheetId);
+  const cached = getFromCache<Employee[]>(key);
+  if (cached) return cached;
+
   const values = await readTab(sheetId, CONFIG_TAB_NAME, token, CONFIG_RANGE);
   if (values.length <= 1) return [];
   const rows = values.slice(1);
-  return rows
+  const list = rows
     .map((row, i) => rowToEmployee(row, i + 2))
     .filter((e): e is Employee => e !== null)
     .sort((a, b) => a.sortOrder - b.sortOrder);
+  setInCache(key, list);
+  return list;
 }
 
 function rowToEmployee(row: RawRow, _rowIndex: number): Employee | null {
@@ -566,6 +607,10 @@ export async function readEmployeeSlots(
   tabName: string,
   token: string,
 ): Promise<Slot[]> {
+  const key = cacheKey('slots', sheetId, tabName);
+  const cached = getFromCache<Slot[]>(key);
+  if (cached) return cached;
+
   const values = await readTab(sheetId, tabName, token, EMPLOYEE_RANGE);
   if (values.length <= 1) return [];
   const slots: Slot[] = [];
@@ -576,6 +621,7 @@ export async function readEmployeeSlots(
     const parsed = rowToSlot(row, rowIndex);
     if (parsed) slots.push(parsed);
   }
+  setInCache(key, slots);
   return slots;
 }
 
@@ -591,7 +637,19 @@ export async function readEmployeeSlotsBatch(
   token: string,
 ): Promise<Map<string, Slot[]>> {
   if (tabNames.length === 0) return new Map();
-  const rangeSpecs = tabNames.map((tab) => `${tab}!${EMPLOYEE_RANGE}`);
+
+  // Check per-tab cache first; if all hit we can return without API call.
+  const result = new Map<string, Slot[]>();
+  const missing: string[] = [];
+  for (const tab of tabNames) {
+    const ck = cacheKey('slots', sheetId, tab);
+    const hit = getFromCache<Slot[]>(ck);
+    if (hit) result.set(tab, hit);
+    else missing.push(tab);
+  }
+  if (missing.length === 0) return result;
+
+  const rangeSpecs = missing.map((tab) => `${tab}!${EMPLOYEE_RANGE}`);
   let batchResults: Array<{ range: string; values: RawRow[] }>;
   try {
     batchResults = await batchGetValues(sheetId, rangeSpecs, token);
@@ -599,23 +657,24 @@ export async function readEmployeeSlotsBatch(
     // If batch fails (e.g. one bad tab), fall back to individual calls so at least
     // some data loads and the UI is usable. This still burns quota but prevents total failure.
     // In practice the callers should only pass valid tabs from getEmployees().
-    const map = new Map<string, Slot[]>();
-    for (const tab of tabNames) {
+    for (const tab of missing) {
       try {
-        map.set(tab, await readEmployeeSlots(sheetId, tab, token));
+        const slots = await readEmployeeSlots(sheetId, tab, token);
+        result.set(tab, slots);
+        setInCache(cacheKey('slots', sheetId, tab), slots);
       } catch {
-        map.set(tab, []);
+        result.set(tab, []);
       }
     }
-    return map;
+    return result;
   }
 
-  const map = new Map<string, Slot[]>();
   for (const { range, values } of batchResults) {
     const tab = extractTabFromRange(range);
-    if (!tab || !tabNames.includes(tab)) continue;
+    if (!tab || !missing.includes(tab)) continue;
     if (values.length <= 1) {
-      map.set(tab, []);
+      result.set(tab, []);
+      setInCache(cacheKey('slots', sheetId, tab), []);
       continue;
     }
     const slots: Slot[] = [];
@@ -625,13 +684,17 @@ export async function readEmployeeSlotsBatch(
       const parsed = rowToSlot(row, i + 1);
       if (parsed) slots.push(parsed);
     }
-    map.set(tab, slots);
+    result.set(tab, slots);
+    setInCache(cacheKey('slots', sheetId, tab), slots);
   }
   // Ensure all requested tabs are present even if missing from response
-  for (const tab of tabNames) {
-    if (!map.has(tab)) map.set(tab, []);
+  for (const tab of missing) {
+    if (!result.has(tab)) {
+      result.set(tab, []);
+      setInCache(cacheKey('slots', sheetId, tab), []);
+    }
   }
-  return map;
+  return result;
 }
 
 function rowToSlot(row: RawRow, rowIndex: number): Slot | null {
