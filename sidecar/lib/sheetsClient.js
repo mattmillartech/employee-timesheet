@@ -557,8 +557,6 @@ async function renameSheetTab(sheetId, oldTitle, newTitle, token) {
   });
 }
 
-const TAB_NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
-
 /**
  * Rename employee (change tabName slug and/or displayName).
  * Mirrors the frontend sheetsApi.ts renameEmployee.
