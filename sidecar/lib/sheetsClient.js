@@ -8,6 +8,28 @@ const SHEETS_API_BASE = 'https://sheets.googleapis.com/v4/spreadsheets';
 const CONFIG_TAB = '_Config';
 const DAY_ABBREV = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
+// Simple in-memory cache for read operations to reduce Sheets API quota usage.
+// 30s TTL. Busted on mutations.
+const readCache = new Map();
+const CACHE_TTL_MS = 30000;
+function cacheKey(...parts) {
+  return parts.map(p => String(p || '')).join('::');
+}
+function getCached(key) {
+  const item = readCache.get(key);
+  if (item && item.expiry > Date.now()) return item.value;
+  readCache.delete(key);
+  return null;
+}
+function setCached(key, value) {
+  readCache.set(key, {value, expiry: Date.now() + CACHE_TTL_MS});
+}
+function bustCache(keyPrefix) {
+  for (const k of Array.from(readCache.keys())) {
+    if (k.startsWith(keyPrefix)) readCache.delete(k);
+  }
+}
+
 export class SheetsError extends Error {
   constructor(status, message, upstream) {
     super(message);
@@ -129,9 +151,12 @@ async function getValues(sheetId, tabName, range, token) {
 }
 
 export async function listEmployees(sheetId, token) {
+  const key = cacheKey('employees', sheetId);
+  const cached = getCached(key);
+  if (cached) return cached;
   const rows = await getValues(sheetId, CONFIG_TAB, 'A:E', token);
   if (rows.length <= 1) return [];
-  return rows
+  const list = rows
     .slice(1)
     .map((row) => ({
       tabName: row[0] ?? '',
@@ -142,9 +167,14 @@ export async function listEmployees(sheetId, token) {
     }))
     .filter((e) => e.tabName && e.displayName)
     .sort((a, b) => a.sortOrder - b.sortOrder);
+  setCached(key, list);
+  return list;
 }
 
 export async function readSlots(sheetId, tabName, token) {
+  const key = cacheKey('slots', sheetId, tabName);
+  const cached = getCached(key);
+  if (cached) return cached;
   if (!(await tabExists(sheetId, tabName, token))) {
     throw new SheetsError(404, `Employee tab not found: ${tabName}`);
   }
@@ -164,6 +194,7 @@ export async function readSlots(sheetId, tabName, token) {
       notes: row[6] ?? '',
     });
   }
+  setCached(key, slots);
   return slots;
 }
 
@@ -246,6 +277,7 @@ export async function upsertSlots(sheetId, tabName, slots, token) {
     );
   }
 
+  bustCache(cacheKey('slots', sheetId, tabName));
   return {
     updated: updates.length,
     appended: appends.length,
@@ -310,6 +342,7 @@ export async function deleteSlots(sheetId, tabName, keys, token) {
     body: JSON.stringify({ requests }),
   });
 
+  bustCache(cacheKey('slots', sheetId, tabName));
   return { deleted: matched.length, missed };
 }
 
@@ -422,6 +455,7 @@ export async function createEmployee(sheetId, input, token) {
     },
   );
 
+  bustCache(cacheKey('employees', sheetId));
   return { tabName, displayName, active, color, sortOrder };
 }
 
@@ -470,6 +504,7 @@ export async function updateEmployee(sheetId, tabName, patch, token) {
       }),
     },
   );
+  bustCache(cacheKey('employees', sheetId));
   return next;
 }
 
@@ -599,6 +634,11 @@ export async function renameEmployee(sheetId, oldTabName, newTabName, newDisplay
     },
   );
 
+  bustCache(cacheKey('employees', sheetId));
+  bustCache(cacheKey('slots', sheetId, oldTabName));
+  if (trimmedNewTab !== oldTabName) {
+    bustCache(cacheKey('slots', sheetId, trimmedNewTab));
+  }
   return {
     tabName: trimmedNewTab,
     displayName: trimmedDisplay,
