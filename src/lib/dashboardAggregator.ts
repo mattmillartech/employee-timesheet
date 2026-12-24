@@ -3,7 +3,6 @@ import {
   eachDayOfInterval,
   endOfMonth,
   endOfYear,
-  parseISODate,
   rangeBounds,
   saturdayOf,
   startOfMonth,
@@ -18,6 +17,24 @@ import type {
   RangeKind,
   Slot,
 } from '@/types';
+
+const DAYS_IN_MONTH = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
+
+function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+function maxDaysInMonth(month: number, leapYear: boolean): number {
+  if (month === 2) return leapYear ? 29 : 28;
+  return DAYS_IN_MONTH[month] ?? 0;
+}
+
+function parseTwoDigits(str: string, offset: number): number {
+  const d0 = str.charCodeAt(offset) - 48;
+  const d1 = str.charCodeAt(offset + 1) - 48;
+  if (d0 < 0 || d0 > 9 || d1 < 0 || d1 > 9) return -1;
+  return d0 * 10 + d1;
+}
 
 export type EmployeeDailyDetail = {
   date: string;
@@ -106,51 +123,6 @@ function employeesInScope(
     : employees.filter((e) => e.tabName === scope.tabName);
 }
 
-function slotsInRange(
-  slots: readonly Slot[],
-  startISO: string,
-  endISO: string,
-): Slot[] {
-  return slots.filter((s) => s.date >= startISO && s.date <= endISO);
-}
-
-function earliestStartByDay(slots: readonly Slot[]): Map<string, string> {
-  const map = new Map<string, string>();
-  for (const s of slots) {
-    if (s.slotType !== 'work' || !s.start) continue;
-    const cur = map.get(s.date);
-    if (cur === undefined || s.start < cur) map.set(s.date, s.start);
-  }
-  return map;
-}
-
-function latestEndByDay(slots: readonly Slot[]): Map<string, string> {
-  const map = new Map<string, string>();
-  for (const s of slots) {
-    if (s.slotType !== 'work' || !s.end) continue;
-    const cur = map.get(s.date);
-    if (cur === undefined || s.end > cur) map.set(s.date, s.end);
-  }
-  return map;
-}
-
-function totalHoursByDay(slots: readonly Slot[]): Map<string, number> {
-  const map = new Map<string, number>();
-  for (const s of slots) {
-    map.set(s.date, (map.get(s.date) ?? 0) + s.hours);
-  }
-  return map;
-}
-
-function breakHoursByDay(slots: readonly Slot[]): Map<string, number> {
-  const map = new Map<string, number>();
-  for (const s of slots) {
-    if (s.slotType !== 'break') continue;
-    map.set(s.date, (map.get(s.date) ?? 0) + Math.abs(s.hours));
-  }
-  return map;
-}
-
 function aggregateWeek(input: AggregatorInput): WeekView {
   const sunday = startOfWeek(input.anchor, { weekStartsOn: 0 });
   const saturday = saturdayOf(sunday);
@@ -159,30 +131,61 @@ function aggregateWeek(input: AggregatorInput): WeekView {
   const endISO = daysISO[daysISO.length - 1] ?? toISODate(saturday);
   const scoped = employeesInScope(input.employees, input.scope);
 
+  const dayIndexByISO = new Map<string, number>();
+  for (let i = 0; i < daysISO.length; i++) {
+    const iso = daysISO[i];
+    if (iso !== undefined) {
+      dayIndexByISO.set(iso, i);
+    }
+  }
+
+  const columnTotals: number[] = Array.from({ length: daysISO.length }, () => 0);
+
   const rows = scoped.map((employee) => {
-    const slots = slotsInRange(input.slotsByEmployee.get(employee.tabName) ?? [], startISO, endISO);
-    const starts = earliestStartByDay(slots);
-    const ends = latestEndByDay(slots);
-    const totals = totalHoursByDay(slots);
-    const breaks = breakHoursByDay(slots);
-    const cells: EmployeeDailyDetail[] = daysISO.map((date) => {
-      const breakH = breaks.get(date) ?? 0;
-      return {
-        date,
-        earliestStart: starts.get(date) ?? null,
-        latestEnd: ends.get(date) ?? null,
-        totalHours: totals.get(date) ?? 0,
-        breakHours: breakH,
-        hasBreak: breakH > 0,
-      };
-    });
-    const rowTotal = cells.reduce((sum, c) => sum + c.totalHours, 0);
+    const slots = input.slotsByEmployee.get(employee.tabName) ?? [];
+    const cells: EmployeeDailyDetail[] = daysISO.map((date) => ({
+      date,
+      earliestStart: null,
+      latestEnd: null,
+      totalHours: 0,
+      breakHours: 0,
+      hasBreak: false,
+    }));
+
+    for (let i = 0; i < slots.length; i++) {
+      const s = slots[i];
+      if (!s) continue;
+      if (s.date < startISO || s.date > endISO) continue;
+      const dayIdx = dayIndexByISO.get(s.date);
+      if (dayIdx === undefined) continue;
+      const cell = cells[dayIdx];
+      if (!cell) continue;
+
+      cell.totalHours += s.hours;
+      if (s.slotType === 'work') {
+        if (s.start && (cell.earliestStart === null || s.start < cell.earliestStart)) {
+          cell.earliestStart = s.start;
+        }
+        if (s.end && (cell.latestEnd === null || s.end > cell.latestEnd)) {
+          cell.latestEnd = s.end;
+        }
+      } else if (s.slotType === 'break') {
+        cell.breakHours += Math.abs(s.hours);
+      }
+    }
+
+    let rowTotal = 0;
+    for (let i = 0; i < cells.length; i++) {
+      const cell = cells[i];
+      if (!cell) continue;
+      cell.hasBreak = cell.breakHours > 0;
+      rowTotal += cell.totalHours;
+      columnTotals[i] = (columnTotals[i] ?? 0) + cell.totalHours;
+    }
+
     return { employee, cells, rowTotal };
   });
 
-  const columnTotals = daysISO.map((_, i) =>
-    rows.reduce((sum, r) => sum + (r.cells[i]?.totalHours ?? 0), 0),
-  );
   const grandTotal = columnTotals.reduce((s, v) => s + v, 0);
 
   return {
@@ -199,6 +202,8 @@ function aggregateWeek(input: AggregatorInput): WeekView {
 function aggregateMonth(input: AggregatorInput): MonthView {
   const monthStart = startOfMonth(input.anchor);
   const monthEnd = endOfMonth(input.anchor);
+  const monthStartISO = toISODate(monthStart);
+  const monthEndISO = toISODate(monthEnd);
   // Weeks whose Sunday is <= monthEnd and whose Saturday >= monthStart.
   const weekStartsISO: string[] = [];
   for (
@@ -209,27 +214,45 @@ function aggregateMonth(input: AggregatorInput): MonthView {
     weekStartsISO.push(toISODate(cursor));
   }
 
+  const lastDay = monthEnd.getDate();
+  const firstDayOfWeek = monthStart.getDay();
+  const dayToWeekIndex = new Int8Array(lastDay + 1);
+  for (let d = 1; d <= lastDay; d++) {
+    dayToWeekIndex[d] = ((firstDayOfWeek + d - 1) / 7) | 0;
+  }
+
+  const weekCount = weekStartsISO.length;
+  const columnTotals: number[] = Array.from({ length: weekCount }, () => 0);
   const scoped = employeesInScope(input.employees, input.scope);
 
   const rows = scoped.map((employee) => {
     const slots = input.slotsByEmployee.get(employee.tabName) ?? [];
-    const cells = weekStartsISO.map((ws) => {
-      const weekEnd = toISODate(addDays(parseISODate(ws) ?? monthStart, 6));
-      const slotsInWeek = slots.filter((s) => s.date >= ws && s.date <= weekEnd);
-      // Clip to the actual month (not spill-over days)
-      const inMonth = slotsInWeek.filter((s) => {
-        const d = parseISODate(s.date);
-        return d !== null && d >= monthStart && d <= monthEnd;
-      });
-      return inMonth.reduce((sum, s) => sum + s.hours, 0);
-    });
-    const rowTotal = cells.reduce((sum, v) => sum + v, 0);
+    const cells: number[] = Array.from({ length: weekCount }, () => 0);
+
+    for (let i = 0; i < slots.length; i++) {
+      const s = slots[i];
+      if (!s) continue;
+      const date = s.date;
+      // Range check against [monthStartISO, monthEndISO] clips spillover days and
+      // guarantees the YYYY-MM- prefix matches the target month.
+      if (date < monthStartISO || date > monthEndISO || date.length !== 10) continue;
+      const day = parseTwoDigits(date, 8);
+      if (day < 1 || day > lastDay) continue;
+      const colIdx = dayToWeekIndex[day];
+      if (colIdx === undefined) continue;
+      cells[colIdx] = (cells[colIdx] ?? 0) + s.hours;
+    }
+
+    let rowTotal = 0;
+    for (let i = 0; i < weekCount; i++) {
+      const v = cells[i] ?? 0;
+      rowTotal += v;
+      columnTotals[i] = (columnTotals[i] ?? 0) + v;
+    }
+
     return { employee, cells, rowTotal };
   });
 
-  const columnTotals = weekStartsISO.map((_, i) =>
-    rows.reduce((sum, r) => sum + (r.cells[i] ?? 0), 0),
-  );
   const grandTotal = columnTotals.reduce((s, v) => s + v, 0);
 
   return {
@@ -245,36 +268,50 @@ function aggregateMonth(input: AggregatorInput): MonthView {
 function aggregateYear(input: AggregatorInput): YearView {
   const yearStart = startOfYear(input.anchor);
   const yearEnd = endOfYear(input.anchor);
+  const year = yearStart.getFullYear();
+  const leap = isLeapYear(year);
+  const yearStartISO = toISODate(yearStart);
+  const yearEndISO = toISODate(yearEnd);
   const scoped = employeesInScope(input.employees, input.scope);
   const monthLabels = Array.from({ length: 12 }, (_, i) =>
-    format(new Date(yearStart.getFullYear(), i, 1), 'MMM'),
+    format(new Date(year, i, 1), 'MMM'),
   );
+  const columnTotals: number[] = Array.from({ length: 12 }, () => 0);
 
   const rows = scoped.map((employee) => {
-    const slots = (input.slotsByEmployee.get(employee.tabName) ?? []).filter((s) => {
-      const d = parseISODate(s.date);
-      return d !== null && d >= yearStart && d <= yearEnd;
-    });
+    const slots = input.slotsByEmployee.get(employee.tabName) ?? [];
     const cells: number[] = Array.from({ length: 12 }, () => 0);
-    for (const s of slots) {
-      const d = parseISODate(s.date);
-      if (!d) continue;
-      const idx = d.getMonth();
-      const current = cells[idx] ?? 0;
-      cells[idx] = current + s.hours;
+
+    for (let i = 0; i < slots.length; i++) {
+      const s = slots[i];
+      if (!s) continue;
+      const date = s.date;
+      // Range check against [yearStartISO, yearEndISO] guarantees the YYYY- prefix.
+      if (date < yearStartISO || date > yearEndISO || date.length !== 10) continue;
+      if (date.charCodeAt(7) !== 45) continue;
+      const month = parseTwoDigits(date, 5);
+      if (month < 1 || month > 12) continue;
+      const day = parseTwoDigits(date, 8);
+      if (day < 1 || day > maxDaysInMonth(month, leap)) continue;
+      const idx = month - 1;
+      cells[idx] = (cells[idx] ?? 0) + s.hours;
     }
-    const rowTotal = cells.reduce((sum, v) => sum + v, 0);
+
+    let rowTotal = 0;
+    for (let i = 0; i < 12; i++) {
+      const v = cells[i] ?? 0;
+      rowTotal += v;
+      columnTotals[i] = (columnTotals[i] ?? 0) + v;
+    }
+
     return { employee, cells, rowTotal };
   });
 
-  const columnTotals = Array.from({ length: 12 }, (_, i) =>
-    rows.reduce((sum, r) => sum + (r.cells[i] ?? 0), 0),
-  );
   const grandTotal = columnTotals.reduce((s, v) => s + v, 0);
 
   return {
     kind: 'year',
-    year: yearStart.getFullYear(),
+    year,
     monthLabels,
     rows,
     columnTotals,
