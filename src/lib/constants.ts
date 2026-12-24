@@ -3,7 +3,6 @@ export const SETTINGS_TAB_NAME = '_Settings';
 export const DASHBOARD_TAB_NAME = 'Dashboard';
 export const ALL_SLOTS_TAB_NAME = '_AllSlots';
 
-export const SETTINGS_COLUMNS = ['key', 'value'] as const;
 export const SETTINGS_RANGE = 'A:B';
 
 export const SETTING_KEYS = {

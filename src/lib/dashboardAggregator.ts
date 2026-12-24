@@ -4,7 +4,6 @@ import {
   endOfMonth,
   endOfYear,
   parseISODate,
-  rangeBounds,
   saturdayOf,
   startOfMonth,
   startOfWeek,
@@ -34,8 +33,6 @@ export type EmployeeDailyDetail = {
 /** Week view model: one row per employee, 7 day cells with start/end/total. */
 export type WeekView = {
   kind: 'week';
-  sunday: string;
-  saturday: string;
   daysISO: string[];
   rows: Array<{
     employee: Employee;
@@ -49,7 +46,6 @@ export type WeekView = {
 /** Month view model: one row per employee, weeks-in-month columns with totals only. */
 export type MonthView = {
   kind: 'month';
-  monthLabel: string; // e.g. "April 2026"
   weekStartsISO: string[]; // Sundays anchoring each displayed week
   rows: Array<{
     employee: Employee;
@@ -63,7 +59,6 @@ export type MonthView = {
 /** Year view model: one row per employee, 12 month columns with totals. */
 export type YearView = {
   kind: 'year';
-  year: number;
   monthLabels: string[]; // length 12 — "Jan", "Feb", ...
   rows: Array<{
     employee: Employee;
@@ -187,8 +182,6 @@ function aggregateWeek(input: AggregatorInput): WeekView {
 
   return {
     kind: 'week',
-    sunday: startISO,
-    saturday: endISO,
     daysISO,
     rows,
     columnTotals,
@@ -234,7 +227,6 @@ function aggregateMonth(input: AggregatorInput): MonthView {
 
   return {
     kind: 'month',
-    monthLabel: format(monthStart, 'MMMM yyyy'),
     weekStartsISO,
     rows,
     columnTotals,
@@ -274,7 +266,6 @@ function aggregateYear(input: AggregatorInput): YearView {
 
   return {
     kind: 'year',
-    year: yearStart.getFullYear(),
     monthLabels,
     rows,
     columnTotals,
@@ -311,8 +302,6 @@ function aggregateAll(input: AggregatorInput): AllTimeView {
 }
 
 export function aggregate(input: AggregatorInput): DashboardView {
-  // Touch rangeBounds so callers can rely on it for their own windowing.
-  void rangeBounds;
   switch (input.range) {
     case 'week':
       return aggregateWeek(input);

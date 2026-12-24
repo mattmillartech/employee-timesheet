@@ -334,14 +334,14 @@ export async function getEmployees(sheetId: string, token: string): Promise<Empl
   if (values.length <= 1) return [];
   const rows = values.slice(1);
   const list = rows
-    .map((row, i) => rowToEmployee(row, i + 2))
+    .map((row) => rowToEmployee(row))
     .filter((e): e is Employee => e !== null)
     .sort((a, b) => a.sortOrder - b.sortOrder);
   setInCache(key, list);
   return list;
 }
 
-function rowToEmployee(row: RawRow, _rowIndex: number): Employee | null {
+function rowToEmployee(row: RawRow): Employee | null {
   const [tabName, displayName, activeStr, color, sortOrderStr] = row;
   if (!tabName || !displayName) return null;
   return {
@@ -507,7 +507,7 @@ export async function renameEmployee(
   // Read _Config once for both employee list and row index (saves a read request).
   const configRows = await readTab(sheetId, CONFIG_TAB_NAME, token, CONFIG_RANGE);
   const currentEmployees: Employee[] = (configRows.length > 1 ? configRows.slice(1) : [])
-    .map((row, i) => rowToEmployee(row, i + 2))
+    .map((row) => rowToEmployee(row))
     .filter((e): e is Employee => e !== null)
     .sort((a, b) => a.sortOrder - b.sortOrder);
 
@@ -666,7 +666,7 @@ export async function readEmployeeSlotsBatch(
   let batchResults: Array<{ range: string; values: RawRow[] }>;
   try {
     batchResults = await batchGetValues(sheetId, rangeSpecs, token);
-  } catch (err) {
+  } catch {
     // If batch fails (e.g. one bad tab), fall back to individual calls so at least
     // some data loads and the UI is usable. This still burns quota but prevents total failure.
     // In practice the callers should only pass valid tabs from getEmployees().
@@ -754,18 +754,6 @@ function asSheetText(s: string): string {
   return s ? `'${s}` : '';
 }
 
-export function slotToRow(slot: Slot): ReadonlyArray<string | number> {
-  return [
-    slot.date,
-    slot.day,
-    slot.slotType,
-    asSheetText(slot.start),
-    asSheetText(slot.end),
-    slot.hours,
-    slot.notes,
-  ];
-}
-
 /** Convenience: re-derive `day` from the date and return a row ready to write. */
 export function slotToRowDerived(slot: Omit<Slot, 'slotId' | 'rowIndex' | 'day'>): ReadonlyArray<string | number> {
   const d = parseISODate(slot.date);
@@ -789,35 +777,6 @@ const DEFAULT_SETTINGS: AppSettings = {
   timezone: DEFAULT_TIMEZONE,
   displayMode: DEFAULT_DISPLAY_MODE,
 };
-
-export async function readAppSettings(
-  sheetId: string,
-  token: string,
-): Promise<AppSettings> {
-  let rows: RawRow[];
-  try {
-    rows = await readTab(sheetId, SETTINGS_TAB_NAME, token, SETTINGS_RANGE);
-  } catch (err) {
-    if (err instanceof SheetsApiError && err.status === 400) {
-      // Tab doesn't exist yet — return defaults; caller may call ensureSettingsTab.
-      return { ...DEFAULT_SETTINGS };
-    }
-    throw err;
-  }
-  const result = { ...DEFAULT_SETTINGS };
-  for (let i = 1; i < rows.length; i++) {
-    const row = rows[i];
-    if (!row) continue;
-    const key = row[0];
-    const value = row[1] ?? '';
-    if (key === SETTING_KEYS.TIMEZONE && value) {
-      result.timezone = value;
-    } else if (key === SETTING_KEYS.DISPLAY_MODE && (value === '12h' || value === '24h')) {
-      result.displayMode = value as DisplayMode;
-    }
-  }
-  return result;
-}
 
 /**
  * Idempotent: creates the `_Settings` tab if absent, writes headers + default

@@ -352,7 +352,6 @@ export async function deleteSlots(sheetId, tabName, keys, token) {
 // with the React UI for everything related to employees.
 // ============================================================
 
-const CONFIG_HEADER = ['tabName', 'displayName', 'active', 'color', 'sortOrder'];
 const EMPLOYEE_HEADER = ['date', 'day', 'slotType', 'start', 'end', 'hours', 'notes'];
 const TAB_NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 

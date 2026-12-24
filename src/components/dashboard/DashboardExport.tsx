@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type JSX } from 'react';
 import { Copy, Printer, Check } from 'lucide-react';
 import { toast } from 'sonner';
 import { copyTSVToClipboard, dashboardToTSV } from '@/lib/payrollExport';

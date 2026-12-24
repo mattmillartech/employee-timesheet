@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type JSX } from 'react';
 import { toast } from 'sonner';
 import { FileSpreadsheet, ExternalLink, Plus } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';

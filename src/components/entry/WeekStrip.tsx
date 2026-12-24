@@ -1,3 +1,4 @@
+import type { JSX } from 'react';
 import clsx from 'clsx';
 import { addDays, format } from '@/lib/dateUtils';
 import { formatHours } from '@/lib/timeUtils';

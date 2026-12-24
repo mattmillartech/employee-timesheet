@@ -14,13 +14,6 @@ export function parseHHMMToMinutes(s: string): number | null {
   return h * 60 + mm;
 }
 
-export function minutesToHHMM(min: number): string {
-  const clamped = ((Math.round(min) % (24 * 60)) + 24 * 60) % (24 * 60);
-  const h = Math.floor(clamped / 60);
-  const mm = clamped % 60;
-  return `${String(h).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
-}
-
 /**
  * Format a 24h "HH:MM" string for display.
  * `12h` returns "7:00 AM" / "3:30 PM"; `24h` returns the value as-is.
@@ -82,7 +75,7 @@ export function normalizeTimeInput(raw: string): string | null {
  * like a time (e.g. "07:00") into a serial-number time value, which then
  * round-trips back via the cell's number format as "0:00", "9:30",
  * "7:00 AM", "2:15 PM", etc. — none of which pass `isValidHHMM`. Writes now
- * force text storage (apostrophe-prefixed in `slotToRow*`), but legacy rows
+ * force text storage (apostrophe-prefixed in `slotToRowDerived`), but legacy rows
  * already in the sheet still need to load cleanly.
  *
  * Returns canonical zero-padded "HH:MM" if recognizable, else the original

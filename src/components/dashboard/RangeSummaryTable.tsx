@@ -1,3 +1,4 @@
+import type { JSX } from 'react';
 import { formatHours } from '@/lib/timeUtils';
 import type { AllTimeView, MonthView, YearView } from '@/lib/dashboardAggregator';
 import { format, parseISODate } from '@/lib/dateUtils';

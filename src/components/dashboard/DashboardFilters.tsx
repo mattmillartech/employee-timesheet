@@ -1,3 +1,4 @@
+import type { JSX } from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import clsx from 'clsx';
 import { format } from '@/lib/dateUtils';

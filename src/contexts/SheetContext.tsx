@@ -6,6 +6,7 @@ import {
   useRef,
   useMemo,
   useState,
+  type JSX,
   type ReactNode,
 } from 'react';
 import { useAuth } from './AuthContext';

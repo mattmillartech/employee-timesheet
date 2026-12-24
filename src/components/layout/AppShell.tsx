@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import type { JSX, ReactNode } from 'react';
 import { Header } from './Header';
 
 export function AppShell({ children }: { children: ReactNode }): JSX.Element {
