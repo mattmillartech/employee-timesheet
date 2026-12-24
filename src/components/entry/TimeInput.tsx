@@ -6,6 +6,7 @@ import {
   type KeyboardEvent,
 } from 'react';
 import clsx from 'clsx';
+import { toast } from 'sonner';
 import {
   autoFormat4Digit,
   formatForDisplay,
@@ -31,29 +32,50 @@ export type TimeInputProps = {
 };
 
 export const TimeInput = forwardRef<HTMLInputElement, TimeInputProps>(function TimeInput(
-  { value, onCommit, displayMode, placeholder = 'HH:MM', ariaLabel, className, disabled, onEnter, onEscape, onAutoComplete, onCtrlEnter },
+  { value, onCommit, displayMode, placeholder, ariaLabel, className, disabled, onEnter, onEscape, onAutoComplete, onCtrlEnter },
   ref,
 ) {
   const [draft, setDraft] = useState<string>(value ? formatForDisplay(value, displayMode) : '');
   const [focused, setFocused] = useState(false);
   const lastCommittedRef = useRef<string>(value);
   const lastDigitsCountRef = useRef<number>(0);
+  const dirtyRef = useRef<boolean>(false);
+
+  const is12h = displayMode === '12h';
+  const resolvedPlaceholder = placeholder ?? (is12h ? 'h:mm AM' : 'HH:MM');
 
   // Sync external value into the draft when not focused.
   useEffect(() => {
     if (!focused) {
       setDraft(value ? formatForDisplay(value, displayMode) : '');
       lastCommittedRef.current = value;
+      dirtyRef.current = false;
     }
   }, [value, displayMode, focused]);
 
   const commit = (raw: string): void => {
-    const normalized = normalizeTimeInput(raw);
-    if (normalized === null) {
-      // Invalid — revert display to last committed value.
-      setDraft(lastCommittedRef.current ? formatForDisplay(lastCommittedRef.current, displayMode) : '');
+    const expectedDisplay = lastCommittedRef.current
+      ? formatForDisplay(lastCommittedRef.current, displayMode)
+      : '';
+    if (!dirtyRef.current || raw === expectedDisplay) {
+      setDraft(expectedDisplay);
+      dirtyRef.current = false;
       return;
     }
+    const normalized = normalizeTimeInput(raw, displayMode);
+    if (normalized === null) {
+      // Invalid — revert display to last committed value, and say so.
+      if (raw.trim()) {
+        toast.error(
+          `"${raw.trim()}" isn't a time. Type ${is12h ? '7:00 AM, 3:30 pm or 1530' : '0700 or 15:30'}.`,
+        );
+      }
+      setDraft(expectedDisplay);
+      dirtyRef.current = false;
+      return;
+    }
+    setDraft(formatForDisplay(normalized, displayMode));
+    dirtyRef.current = false;
     if (normalized !== lastCommittedRef.current) {
       lastCommittedRef.current = normalized;
       onCommit(normalized);
@@ -64,6 +86,7 @@ export const TimeInput = forwardRef<HTMLInputElement, TimeInputProps>(function T
     if (e.key === 'Escape') {
       e.preventDefault();
       setDraft(lastCommittedRef.current ? formatForDisplay(lastCommittedRef.current, displayMode) : '');
+      dirtyRef.current = false;
       (e.currentTarget as HTMLInputElement).blur();
       onEscape?.();
       return;
@@ -83,15 +106,16 @@ export const TimeInput = forwardRef<HTMLInputElement, TimeInputProps>(function T
     <input
       ref={ref}
       type="text"
-      inputMode="numeric"
+      inputMode={is12h ? 'text' : 'numeric'}
       autoComplete="off"
       spellCheck={false}
       disabled={disabled}
       aria-label={ariaLabel}
-      placeholder={placeholder}
+      placeholder={resolvedPlaceholder}
       value={focused ? draft : value ? formatForDisplay(value, displayMode) : ''}
       onFocus={(e) => {
         setFocused(true);
+        dirtyRef.current = false;
         lastDigitsCountRef.current = (draft.match(/\d/g) ?? []).length;
         // Select everything so a fresh type replaces the value.
         setTimeout(() => e.target.select(), 0);
@@ -102,6 +126,13 @@ export const TimeInput = forwardRef<HTMLInputElement, TimeInputProps>(function T
       }}
       onChange={(e) => {
         const raw = e.target.value;
+        dirtyRef.current = true;
+        if (is12h) {
+          // Preserve digits, colon, space, period, and AM/PM characters in 12h mode.
+          const cleaned = raw.replace(/[^\d:apm.\s]/gi, '');
+          setDraft(cleaned);
+          return;
+        }
         // Only keep digits / colon / space / AM / PM for readable display
         const cleaned = raw.replace(/[^\d:apm\s]/gi, '');
         const formatted = autoFormat4Digit(cleaned);
@@ -123,7 +154,8 @@ export const TimeInput = forwardRef<HTMLInputElement, TimeInputProps>(function T
       onKeyDown={handleKeyDown}
       className={clsx(
         'font-mono tabular-nums text-center rounded-md border bg-surface-2',
-        'px-2 py-1.5 w-24 text-sm',
+        'px-2 py-1.5 text-sm',
+        is12h ? 'w-28' : 'w-24',
         'focus:outline-none focus:ring-2 focus:ring-primary/50 focus:border-primary',
         'disabled:opacity-50 disabled:cursor-not-allowed',
         !isValidHHMM(value) && value !== ''

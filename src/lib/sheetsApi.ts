@@ -17,23 +17,27 @@ import {
 import type { AppSettings, DisplayMode, Employee, GoogleUserInfo, RawRow, Slot, SlotType } from '@/types';
 import { dayAbbrev, parseISODate, toISODate } from './dateUtils';
 import { calculateHours, isValidHHMM, normalizeStoredTime } from './timeUtils';
+import { resilientFetch, SheetsApiError } from './resilientFetch';
 
-export class SheetsApiError extends Error {
-  public readonly status: number;
-  public readonly upstream: unknown;
-  public constructor(status: number, message: string, upstream?: unknown) {
-    super(message);
-    this.name = 'SheetsApiError';
-    this.status = status;
-    this.upstream = upstream;
-  }
-}
+export { SheetsApiError };
+
+export type ReadOptions = {
+  bypassCache?: boolean;
+};
 
 // Simple in-memory read cache to reduce Sheets API read quota pressure.
 // 30s TTL is aggressive enough for UI while protecting against rapid re-renders
 // and concurrent component mounts. Writes/mutations explicitly bust relevant keys.
 const READ_CACHE_TTL_MS = 30_000;
 const readCache = new Map<string, { data: unknown; expiresAt: number }>();
+// Maps spreadsheetId -> (tabTitle -> numeric sheetId) to avoid repeated
+// spreadsheet metadata GETs on every deleteRow call. Invalidated whenever tabs
+// are added, renamed, or deleted.
+const sheetIdCache = new Map<string, Map<string, number>>();
+
+export function clearReadCache(): void {
+  readCache.clear();
+}
 
 function cacheKey(...parts: (string | number | undefined)[]): string {
   return parts.map((p) => String(p ?? '')).join('::');
@@ -52,10 +56,35 @@ function setInCache(key: string, data: unknown): void {
   readCache.set(key, { data, expiresAt: Date.now() + READ_CACHE_TTL_MS });
 }
 
+function populateSheetIdCache(
+  spreadsheetId: string,
+  props: SpreadsheetProperties,
+): Map<string, number> {
+  const map = new Map<string, number>();
+  for (const s of props.sheets ?? []) {
+    const title = s.properties?.title;
+    const id = s.properties?.sheetId;
+    if (title !== undefined && id !== undefined) {
+      map.set(title, id);
+    }
+  }
+  sheetIdCache.set(spreadsheetId, map);
+  return map;
+}
+
+export function invalidateSheetIdCache(spreadsheetId?: string): void {
+  if (spreadsheetId === undefined) {
+    sheetIdCache.clear();
+    return;
+  }
+  sheetIdCache.delete(spreadsheetId);
+}
+
 function bustCacheForSheet(sheetId: string): void {
   for (const k of Array.from(readCache.keys())) {
     if (k.includes(sheetId)) readCache.delete(k);
   }
+  invalidateSheetIdCache(sheetId);
 }
 
 function bustCacheForTab(sheetId: string, tabName: string): void {
@@ -65,49 +94,28 @@ function bustCacheForTab(sheetId: string, tabName: string): void {
 }
 
 /**
- * Lightweight fetch wrapper used by every Sheets call.
- * The 401-retry behavior is layered in AuthContext via `useSheetData` — this
- * function is the one-shot "do the call, throw on failure" primitive.
+ * Resilient fetch wrapper used by every Sheets call.
+ * Applies AbortController timeouts, bounded 429/5xx backoff on idempotent
+ * reads, and plain-language error normalization while preserving numeric
+ * `status` so `useSheetRunner` can refresh expired tokens on 401.
  */
 async function sheetsFetch<T>(
   url: string,
   token: string,
   init?: RequestInit,
 ): Promise<T> {
-  const response = await fetch(url, {
-    // `cache: 'no-store'` forces the browser to bypass any HTTP cache.
-    // The Sheets API serves `cache-control: private, max-age=0`, but with
-    // a stable Bearer token + URL the browser can still serve a stale
-    // body via the disk cache between mutations and the next read,
-    // which makes a freshly-deleted row appear to "come back".
-    cache: 'no-store',
-    ...init,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-      ...(init?.headers ?? {}),
+  return resilientFetch<T>(
+    url,
+    token,
+    {
+      ...init,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(init?.headers ?? {}),
+      },
     },
-  });
-  const bodyText = await response.text();
-  let parsed: unknown = null;
-  if (bodyText) {
-    try {
-      parsed = JSON.parse(bodyText);
-    } catch {
-      parsed = bodyText;
-    }
-  }
-  if (!response.ok) {
-    const message = extractGoogleErrorMessage(parsed) ?? `Sheets API ${response.status}`;
-    throw new SheetsApiError(response.status, message, parsed);
-  }
-  return parsed as T;
-}
-
-function extractGoogleErrorMessage(body: unknown): string | null {
-  if (typeof body !== 'object' || body === null) return null;
-  const err = (body as { error?: { message?: string } }).error;
-  return err?.message ?? null;
+    { serviceName: 'Google Sheets' },
+  );
 }
 
 function encodeRange(tab: string, range: string): string {
@@ -119,13 +127,9 @@ function encodeRange(tab: string, range: string): string {
 // ============================================================
 
 export async function fetchUserInfo(token: string): Promise<GoogleUserInfo> {
-  const response = await fetch(USERINFO_ENDPOINT, {
-    headers: { Authorization: `Bearer ${token}` },
+  return resilientFetch<GoogleUserInfo>(USERINFO_ENDPOINT, token, undefined, {
+    serviceName: 'Google',
   });
-  if (!response.ok) {
-    throw new SheetsApiError(response.status, 'Failed to fetch user info');
-  }
-  return (await response.json()) as GoogleUserInfo;
 }
 
 /**
@@ -186,21 +190,43 @@ export async function readTab(
   return data.values ?? [];
 }
 
+/**
+ * Parse the 1-based starting row index from a Google Sheets A1 `updatedRange`
+ * string such as `'john-doe'!A15:G15`, `Sheet1!A2:G2`, or `A15`.
+ * Returns `null` when absent or unparseable.
+ */
+export function parseUpdatedRangeStartRow(updatedRange?: string): number | null {
+  if (!updatedRange) return null;
+  const bangIdx = updatedRange.lastIndexOf('!');
+  const cellRange = (bangIdx >= 0 ? updatedRange.slice(bangIdx + 1) : updatedRange).trim();
+  const match = /^\$?[A-Z]+\$?(\d+)(?::\$?[A-Z]+\$?\d+)?$/i.exec(cellRange);
+  if (!match?.[1]) return null;
+  const row = Number.parseInt(match[1], 10);
+  return Number.isInteger(row) && row >= 1 ? row : null;
+}
+
+type AppendValuesResponse = {
+  updates?: {
+    updatedRange?: string;
+  };
+};
+
 export async function appendRows(
   sheetId: string,
   tabName: string,
   rows: ReadonlyArray<ReadonlyArray<string | number>>,
   token: string,
   range?: string,
-): Promise<void> {
+): Promise<number | null> {
   const url =
     `${SHEETS_API_BASE}/${sheetId}/values/${encodeRange(tabName, range ?? EMPLOYEE_RANGE)}:append` +
     `?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`;
-  await sheetsFetch(url, token, {
+  const res = await sheetsFetch<AppendValuesResponse | null>(url, token, {
     method: 'POST',
     body: JSON.stringify({ values: rows }),
   });
   bustCacheForTab(sheetId, tabName);
+  return parseUpdatedRangeStartRow(res?.updates?.updatedRange);
 }
 
 export async function updateRow(
@@ -231,8 +257,8 @@ export async function updateRow(
  * but a stale read or a wrong-indexed clear was leaving the original row
  * intact). `deleteDimension` removes the row entirely, so even if the
  * caller's `rowIndex` were off by one we'd shift a different row instead
- * of leaving the bad row behind silently. Caller MUST reload after to
- * resync rowIndexes since subsequent rows just shifted up by one.
+ * of leaving the bad row behind silently. Subsequent rows shift up by one;
+ * callers can update local `rowIndex` values in place or reload.
  */
 export async function deleteRow(
   sheetId: string,
@@ -240,29 +266,32 @@ export async function deleteRow(
   rowIndex: number,
   token: string,
 ): Promise<void> {
-  const props = await listSheetProperties(sheetId, token);
-  const sheet = props.sheets?.find((s) => s.properties?.title === tabName);
-  const numericSheetId = sheet?.properties?.sheetId;
-  if (numericSheetId === undefined) {
-    throw new SheetsApiError(404, `Tab not found: ${tabName}`);
-  }
-  await sheetsFetch(`${SHEETS_API_BASE}/${sheetId}:batchUpdate`, token, {
-    method: 'POST',
-    body: JSON.stringify({
-      requests: [
-        {
-          deleteDimension: {
-            range: {
-              sheetId: numericSheetId,
-              dimension: 'ROWS',
-              startIndex: rowIndex - 1,
-              endIndex: rowIndex,
+  const numericSheetId = await getNumericSheetId(sheetId, tabName, token);
+  try {
+    await sheetsFetch(`${SHEETS_API_BASE}/${sheetId}:batchUpdate`, token, {
+      method: 'POST',
+      body: JSON.stringify({
+        requests: [
+          {
+            deleteDimension: {
+              range: {
+                sheetId: numericSheetId,
+                dimension: 'ROWS',
+                startIndex: rowIndex - 1,
+                endIndex: rowIndex,
+              },
             },
           },
-        },
-      ],
-    }),
-  });
+        ],
+      }),
+    });
+  } catch (err) {
+    if (err instanceof SheetsApiError && (err.status === 400 || err.status === 404)) {
+      invalidateSheetIdCache(sheetId);
+    }
+    throw err;
+  }
+  bustCacheForTab(sheetId, tabName);
 }
 
 export type BatchUpdateEntry = {
@@ -288,7 +317,9 @@ export async function batchUpdateValues(
   for (const e of entries) {
     const parts = e.range.split('!');
     const tab = (parts[0] || '').replace(/'/g, '');
-    if (tab && tab !== CONFIG_TAB_NAME && tab !== SETTINGS_TAB_NAME) {
+    if (tab === CONFIG_TAB_NAME) {
+      readCache.delete(cacheKey('employees', sheetId));
+    } else if (tab && tab !== SETTINGS_TAB_NAME) {
       bustCacheForTab(sheetId, tab);
     }
   }
@@ -325,23 +356,32 @@ function extractTabFromRange(rangeStr: string): string {
 // Config tab (employee registry)
 // ============================================================
 
-export async function getEmployees(sheetId: string, token: string): Promise<Employee[]> {
+export async function getEmployees(
+  sheetId: string,
+  token: string,
+  options?: ReadOptions,
+): Promise<Employee[]> {
   const key = cacheKey('employees', sheetId);
-  const cached = getFromCache<Employee[]>(key);
-  if (cached) return cached;
+  if (!options?.bypassCache) {
+    const cached = getFromCache<Employee[]>(key);
+    if (cached) return cached;
+  }
 
   const values = await readTab(sheetId, CONFIG_TAB_NAME, token, CONFIG_RANGE);
-  if (values.length <= 1) return [];
+  if (values.length <= 1) {
+    setInCache(key, []);
+    return [];
+  }
   const rows = values.slice(1);
   const list = rows
-    .map((row, i) => rowToEmployee(row, i + 2))
+    .map((row) => rowToEmployee(row))
     .filter((e): e is Employee => e !== null)
     .sort((a, b) => a.sortOrder - b.sortOrder);
   setInCache(key, list);
   return list;
 }
 
-function rowToEmployee(row: RawRow, _rowIndex: number): Employee | null {
+function rowToEmployee(row: RawRow): Employee | null {
   const [tabName, displayName, activeStr, color, sortOrderStr] = row;
   if (!tabName || !displayName) return null;
   return {
@@ -467,6 +507,7 @@ async function renameSheetTab(
       ],
     }),
   });
+  invalidateSheetIdCache(sheetId);
 }
 
 const TAB_NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -507,7 +548,7 @@ export async function renameEmployee(
   // Read _Config once for both employee list and row index (saves a read request).
   const configRows = await readTab(sheetId, CONFIG_TAB_NAME, token, CONFIG_RANGE);
   const currentEmployees: Employee[] = (configRows.length > 1 ? configRows.slice(1) : [])
-    .map((row, i) => rowToEmployee(row, i + 2))
+    .map((row) => rowToEmployee(row))
     .filter((e): e is Employee => e !== null)
     .sort((a, b) => a.sortOrder - b.sortOrder);
 
@@ -609,6 +650,7 @@ export async function updateConfigOrder(
     });
   }
   await batchUpdateValues(sheetId, entries, token);
+  bustCacheForSheet(sheetId);
 }
 
 // ============================================================
@@ -619,13 +661,19 @@ export async function readEmployeeSlots(
   sheetId: string,
   tabName: string,
   token: string,
+  options?: ReadOptions,
 ): Promise<Slot[]> {
   const key = cacheKey('slots', sheetId, tabName);
-  const cached = getFromCache<Slot[]>(key);
-  if (cached) return cached;
+  if (!options?.bypassCache) {
+    const cached = getFromCache<Slot[]>(key);
+    if (cached) return cached;
+  }
 
   const values = await readTab(sheetId, tabName, token, EMPLOYEE_RANGE);
-  if (values.length <= 1) return [];
+  if (values.length <= 1) {
+    setInCache(key, []);
+    return [];
+  }
   const slots: Slot[] = [];
   for (let i = 1; i < values.length; i++) {
     const row = values[i];
@@ -638,48 +686,60 @@ export async function readEmployeeSlots(
   return slots;
 }
 
+/** Read one row straight from the sheet, to check what it holds before writing to it. */
+export async function readEmployeeRow(
+  sheetId: string,
+  tabName: string,
+  rowIndex: number,
+  token: string,
+): Promise<Slot | null> {
+  const values = await readTab(sheetId, tabName, token, `A${rowIndex}:G${rowIndex}`);
+  return values[0] ? rowToSlot(values[0], rowIndex) : null;
+}
+
 /**
  * Load slots for multiple employees using a SINGLE batchGet request.
  * This is critical to stay under Sheets "Read requests per minute per user" quota
  * when there are several active employees (the old Promise.all of individual reads
  * would issue N separate read requests).
+ *
+ * Errors propagate directly so callers (e.g. `useSheetRunner` for 401 refresh
+ * and `DashboardPage` error states) handle failures instead of rendering 0.00h.
+ *
+ * One exception: Google refuses the whole request when a single tab is gone. The
+ * other tabs are then loaded without it, and the missing one is left out of the
+ * result, so the caller can say which employee has no tab.
  */
 export async function readEmployeeSlotsBatch(
   sheetId: string,
   tabNames: readonly string[],
   token: string,
+  options?: ReadOptions,
 ): Promise<Map<string, Slot[]>> {
   if (tabNames.length === 0) return new Map();
 
-  // Check per-tab cache first; if all hit we can return without API call.
+  // Check per-tab cache first unless bypassing cache; if all hit, skip the API call.
   const result = new Map<string, Slot[]>();
   const missing: string[] = [];
   for (const tab of tabNames) {
     const ck = cacheKey('slots', sheetId, tab);
-    const hit = getFromCache<Slot[]>(ck);
+    const hit = options?.bypassCache ? undefined : getFromCache<Slot[]>(ck);
     if (hit) result.set(tab, hit);
     else missing.push(tab);
   }
   if (missing.length === 0) return result;
 
   const rangeSpecs = missing.map((tab) => `${tab}!${EMPLOYEE_RANGE}`);
-  let batchResults: Array<{ range: string; values: RawRow[] }>;
+  let batchResults: Awaited<ReturnType<typeof batchGetValues>>;
   try {
     batchResults = await batchGetValues(sheetId, rangeSpecs, token);
   } catch (err) {
-    // If batch fails (e.g. one bad tab), fall back to individual calls so at least
-    // some data loads and the UI is usable. This still burns quota but prevents total failure.
-    // In practice the callers should only pass valid tabs from getEmployees().
-    for (const tab of missing) {
-      try {
-        const slots = await readEmployeeSlots(sheetId, tab, token);
-        result.set(tab, slots);
-        setInCache(cacheKey('slots', sheetId, tab), slots);
-      } catch {
-        result.set(tab, []);
-      }
-    }
-    return result;
+    if (!(err instanceof SheetsApiError) || err.status !== 400) throw err;
+    const props = await listSheetProperties(sheetId, token);
+    const titles = new Set((props.sheets ?? []).map((s) => s.properties?.title));
+    const present = tabNames.filter((tab) => titles.has(tab));
+    if (present.length === tabNames.length) throw err;
+    return readEmployeeSlotsBatch(sheetId, present, token, options);
   }
 
   for (const { range, values } of batchResults) {
@@ -754,18 +814,6 @@ function asSheetText(s: string): string {
   return s ? `'${s}` : '';
 }
 
-export function slotToRow(slot: Slot): ReadonlyArray<string | number> {
-  return [
-    slot.date,
-    slot.day,
-    slot.slotType,
-    asSheetText(slot.start),
-    asSheetText(slot.end),
-    slot.hours,
-    slot.notes,
-  ];
-}
-
 /** Convenience: re-derive `day` from the date and return a row ready to write. */
 export function slotToRowDerived(slot: Omit<Slot, 'slotId' | 'rowIndex' | 'day'>): ReadonlyArray<string | number> {
   const d = parseISODate(slot.date);
@@ -789,35 +837,6 @@ const DEFAULT_SETTINGS: AppSettings = {
   timezone: DEFAULT_TIMEZONE,
   displayMode: DEFAULT_DISPLAY_MODE,
 };
-
-export async function readAppSettings(
-  sheetId: string,
-  token: string,
-): Promise<AppSettings> {
-  let rows: RawRow[];
-  try {
-    rows = await readTab(sheetId, SETTINGS_TAB_NAME, token, SETTINGS_RANGE);
-  } catch (err) {
-    if (err instanceof SheetsApiError && err.status === 400) {
-      // Tab doesn't exist yet — return defaults; caller may call ensureSettingsTab.
-      return { ...DEFAULT_SETTINGS };
-    }
-    throw err;
-  }
-  const result = { ...DEFAULT_SETTINGS };
-  for (let i = 1; i < rows.length; i++) {
-    const row = rows[i];
-    if (!row) continue;
-    const key = row[0];
-    const value = row[1] ?? '';
-    if (key === SETTING_KEYS.TIMEZONE && value) {
-      result.timezone = value;
-    } else if (key === SETTING_KEYS.DISPLAY_MODE && (value === '12h' || value === '24h')) {
-      result.displayMode = value as DisplayMode;
-    }
-  }
-  return result;
-}
 
 /**
  * Idempotent: creates the `_Settings` tab if absent, writes headers + default
@@ -854,6 +873,7 @@ export async function ensureSettingsTab(
         ],
       }),
     });
+    invalidateSheetIdCache(sheetId);
     // Write header + default rows.
     await updateRow(sheetId, SETTINGS_TAB_NAME, 1, ['key', 'value'], token, 'A1:B1');
     await appendRows(
@@ -949,7 +969,25 @@ async function listSheetProperties(
   token: string,
 ): Promise<SpreadsheetProperties> {
   const url = `${SHEETS_API_BASE}/${sheetId}?fields=sheets(properties(sheetId,title,index))`;
-  return sheetsFetch<SpreadsheetProperties>(url, token);
+  const props = await sheetsFetch<SpreadsheetProperties>(url, token);
+  populateSheetIdCache(sheetId, props);
+  return props;
+}
+
+async function getNumericSheetId(
+  sheetId: string,
+  tabName: string,
+  token: string,
+): Promise<number> {
+  const cached = sheetIdCache.get(sheetId)?.get(tabName);
+  if (cached !== undefined) return cached;
+  const props = await listSheetProperties(sheetId, token);
+  const refreshed = sheetIdCache.get(sheetId)?.get(tabName) ??
+    props.sheets?.find((s) => s.properties?.title === tabName)?.properties?.sheetId;
+  if (refreshed === undefined) {
+    throw new SheetsApiError(404, `Tab not found: ${tabName}`);
+  }
+  return refreshed;
 }
 
 /**
@@ -1041,6 +1079,7 @@ export async function initOrRebuildDashboardTab(
       if (p?.title === DASHBOARD_TAB_NAME && p.sheetId !== undefined) dashboardSheetId = p.sheetId;
       if (p?.title === ALL_SLOTS_TAB_NAME && p.sheetId !== undefined) allSlotsSheetId = p.sheetId;
     }
+    invalidateSheetIdCache(sheetId);
   }
 
   // We need both IDs from here on out.

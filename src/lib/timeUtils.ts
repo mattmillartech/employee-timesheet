@@ -1,6 +1,18 @@
-import type { SlotType } from '@/types';
+import type { DisplayMode, SlotType } from '@/types';
 
 const HHMM_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+const TIME_12H_RE = /^\s*(\d{1,2}):?(\d{2})\s*([AaPp])\.?[Mm]?\.?\s*$/;
+
+function to24HourFrom12Hour(h: number, mm: number, period: 'A' | 'P'): string | null {
+  if (h < 1 || h > 12 || mm < 0 || mm > 59) return null;
+  let h24 = h;
+  if (period === 'A') {
+    if (h24 === 12) h24 = 0;
+  } else if (h24 !== 12) {
+    h24 += 12;
+  }
+  return `${String(h24).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
 
 export function isValidHHMM(s: string): boolean {
   return HHMM_RE.test(s);
@@ -14,18 +26,11 @@ export function parseHHMMToMinutes(s: string): number | null {
   return h * 60 + mm;
 }
 
-export function minutesToHHMM(min: number): string {
-  const clamped = ((Math.round(min) % (24 * 60)) + 24 * 60) % (24 * 60);
-  const h = Math.floor(clamped / 60);
-  const mm = clamped % 60;
-  return `${String(h).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
-}
-
 /**
  * Format a 24h "HH:MM" string for display.
  * `12h` returns "7:00 AM" / "3:30 PM"; `24h` returns the value as-is.
  */
-export function formatForDisplay(hhmm: string, mode: '12h' | '24h'): string {
+export function formatForDisplay(hhmm: string, mode: DisplayMode): string {
   if (mode === '24h') return hhmm;
   const m = HHMM_RE.exec(hhmm);
   if (!m) return hhmm;
@@ -66,12 +71,38 @@ export function autoFormat4Digit(raw: string): string {
   return `${digits.slice(0, 2)}:${digits.slice(2)}`;
 }
 
-/** Normalize user input to a valid HH:MM string if possible; returns null if not. */
-export function normalizeTimeInput(raw: string): string | null {
-  const autoFormatted = autoFormat4Digit(raw);
+/**
+ * Parse a 12-hour time string with explicit AM/PM marker into canonical 24-hour "HH:MM".
+ * Accepts colon-formatted ("7:00 AM", "3:30 p", "12:30 AM") and compact 3- or 4-digit
+ * forms ("700am", "1145pm"). Returns null if the period is missing or the time is out of
+ * 1:00–12:59 range.
+ */
+export function parse12HourTime(raw: string): string | null {
+  const m = TIME_12H_RE.exec(raw);
+  if (!m || !m[1] || !m[2] || !m[3]) return null;
+  const h = Number(m[1]);
+  const mm = Number(m[2]);
+  const period = m[3].toUpperCase() as 'A' | 'P';
+  return to24HourFrom12Hour(h, mm, period);
+}
+
+/** Normalize user input to a valid 24h HH:MM string if possible; returns null if not. */
+export function normalizeTimeInput(
+  raw: string,
+  displayMode: DisplayMode = '24h',
+): string | null {
+  if (displayMode === '12h') {
+    // Four digits are always 24-hour time ("0700", "1500"), as the entry page says.
+    // "7:00" stays refused: it could be morning or evening.
+    const digits = raw.trim();
+    const fourDigits = /^\d{4}$/.test(digits) ? autoFormat4Digit(digits) : '';
+    return isValidHHMM(fourDigits) ? fourDigits : parse12HourTime(raw);
+  }
+  const trimmed = raw.trim();
+  const autoFormatted = autoFormat4Digit(trimmed);
   if (isValidHHMM(autoFormatted)) return autoFormatted;
   // Also accept already-formatted HH:MM
-  if (isValidHHMM(raw)) return raw;
+  if (isValidHHMM(trimmed)) return trimmed;
   return null;
 }
 
@@ -82,7 +113,7 @@ export function normalizeTimeInput(raw: string): string | null {
  * like a time (e.g. "07:00") into a serial-number time value, which then
  * round-trips back via the cell's number format as "0:00", "9:30",
  * "7:00 AM", "2:15 PM", etc. — none of which pass `isValidHHMM`. Writes now
- * force text storage (apostrophe-prefixed in `slotToRow*`), but legacy rows
+ * force text storage (apostrophe-prefixed in `slotToRowDerived`), but legacy rows
  * already in the sheet still need to load cleanly.
  *
  * Returns canonical zero-padded "HH:MM" if recognizable, else the original
@@ -93,19 +124,14 @@ export function normalizeStoredTime(s: string): string {
   if (isValidHHMM(s)) return s;
   const m = /^\s*(\d{1,2}):(\d{2})(?:\s*([AaPp])\.?[Mm]?\.?)?\s*$/.exec(s);
   if (!m) return s;
-  let h = Number(m[1]);
+  const h = Number(m[1]);
   const mm = Number(m[2]);
   if (mm > 59) return s;
   const period = m[3]?.toUpperCase();
-  if (period === 'A') {
-    if (h < 1 || h > 12) return s;
-    if (h === 12) h = 0;
-  } else if (period === 'P') {
-    if (h < 1 || h > 12) return s;
-    if (h !== 12) h += 12;
-  } else if (h > 23) {
-    return s;
+  if (period === 'A' || period === 'P') {
+    return to24HourFrom12Hour(h, mm, period) ?? s;
   }
+  if (h > 23) return s;
   return `${String(h).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
 }
 

@@ -65,13 +65,16 @@ export function useWeekNav(timezone: string, initialISO?: string): WeekNav {
     setSelectedDate(toISODate(todayDate));
   }, [todayDate]);
 
-  return {
-    sunday,
-    weekDaysISO,
-    selectedDate,
-    setSelectedDate,
-    gotoPrevWeek,
-    gotoNextWeek,
-    gotoThisWeek,
-  };
+  return useMemo(
+    () => ({
+      sunday,
+      weekDaysISO,
+      selectedDate,
+      setSelectedDate,
+      gotoPrevWeek,
+      gotoNextWeek,
+      gotoThisWeek,
+    }),
+    [sunday, weekDaysISO, selectedDate, gotoPrevWeek, gotoNextWeek, gotoThisWeek],
+  );
 }

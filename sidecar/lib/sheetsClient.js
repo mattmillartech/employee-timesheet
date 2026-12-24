@@ -4,64 +4,125 @@
 // locking + zod-validated upsert-by-key semantics on top of the raw Sheets
 // REST API. It's safe to run anywhere by anyone.
 
+import { createHash } from 'node:crypto';
+import { resilientFetch, SheetsError } from './resilientFetch.js';
+
+export { SheetsError };
+
 const SHEETS_API_BASE = 'https://sheets.googleapis.com/v4/spreadsheets';
 const CONFIG_TAB = '_Config';
 const DAY_ABBREV = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
-// Simple in-memory cache for read operations to reduce Sheets API quota usage.
-// 30s TTL. Busted on mutations.
+// Simple in-memory LRU + TTL cache for read operations to reduce Sheets API
+// quota usage. 30s TTL, bounded capacity, busted on mutations.
+//
+// Google decides who may read a sheet, so a stored answer may only go back to
+// the token Google gave it to. The caller's token (as a hash, so the map never
+// holds a usable token) is therefore the last part of every key. Last, because
+// a mutation busts by the leading parts and must clear every caller.
 const readCache = new Map();
+const inFlightReads = new Map();
 const CACHE_TTL_MS = 30000;
+const DEFAULT_CACHE_MAX_ENTRIES = 500;
+let cacheMaxEntries = DEFAULT_CACHE_MAX_ENTRIES;
+
+export function clearReadCache() {
+  readCache.clear();
+  inFlightReads.clear();
+}
 function cacheKey(...parts) {
   return parts.map(p => String(p || '')).join('::');
 }
+function callerKey(token, ...parts) {
+  return cacheKey(...parts, createHash('sha256').update(String(token ?? '')).digest('hex'));
+}
 function getCached(key) {
   const item = readCache.get(key);
-  if (item && item.expiry > Date.now()) return item.value;
+  if (!item) return null;
+  if (item.expiry <= Date.now()) {
+    readCache.delete(key);
+    return null;
+  }
+  // Promote to most-recently-used position.
   readCache.delete(key);
-  return null;
+  readCache.set(key, item);
+  return item.value;
 }
 function setCached(key, value) {
-  readCache.set(key, {value, expiry: Date.now() + CACHE_TTL_MS});
-}
-function bustCache(keyPrefix) {
-  for (const k of Array.from(readCache.keys())) {
-    if (k.startsWith(keyPrefix)) readCache.delete(k);
+  if (readCache.has(key)) {
+    readCache.delete(key);
+  }
+  while (readCache.size >= cacheMaxEntries && readCache.size > 0) {
+    const oldestKey = readCache.keys().next().value;
+    readCache.delete(oldestKey);
+  }
+  if (cacheMaxEntries > 0) {
+    readCache.set(key, { value, expiry: Date.now() + CACHE_TTL_MS });
   }
 }
-
-export class SheetsError extends Error {
-  constructor(status, message, upstream) {
-    super(message);
-    this.name = 'SheetsError';
-    this.status = status;
-    this.upstream = upstream;
+function bustCache(key) {
+  const covers = k => k === key || k.startsWith(`${key}::`);
+  for (const k of readCache.keys()) {
+    if (covers(k)) readCache.delete(k);
   }
-}
-
-async function sheetsFetch(url, token, init) {
-  const res = await fetch(url, {
-    ...init,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-      ...(init?.headers ?? {}),
-    },
-  });
-  const text = await res.text();
-  let body = null;
-  if (text) {
-    try {
-      body = JSON.parse(text);
-    } catch {
-      body = text;
+  for (const [k, inflight] of inFlightReads) {
+    if (covers(k)) {
+      inflight.invalidated = true;
+      inFlightReads.delete(k);
     }
   }
-  if (!res.ok) {
-    const message = body?.error?.message ?? `Sheets API ${res.status}`;
-    throw new SheetsError(res.status, message, body);
-  }
-  return body;
+}
+function bustTabCache(sheetId, tabName) {
+  bustCache(cacheKey('slots', sheetId, tabName));
+  bustCache(cacheKey('weeks', sheetId, tabName));
+}
+async function coalesceRead(key, fetcher) {
+  const cached = getCached(key);
+  if (cached !== null) return cached;
+  const existing = inFlightReads.get(key);
+  if (existing) return existing.promise;
+  const entry = { promise: null, invalidated: false };
+  const promise = (async () => {
+    try {
+      const value = await fetcher();
+      if (!entry.invalidated) {
+        setCached(key, value);
+      }
+      return value;
+    } finally {
+      if (inFlightReads.get(key) === entry) {
+        inFlightReads.delete(key);
+      }
+    }
+  })();
+  entry.promise = promise;
+  inFlightReads.set(key, entry);
+  return promise;
+}
+
+// Internal testing hooks (not part of the public HTTP contract).
+export const _internal = {
+  readCache,
+  inFlightReads,
+  cacheKey,
+  callerKey,
+  bustCache,
+  resetCache() {
+    readCache.clear();
+    inFlightReads.clear();
+    cacheMaxEntries = DEFAULT_CACHE_MAX_ENTRIES;
+  },
+  setCacheMaxEntries(limit) {
+    cacheMaxEntries = limit;
+    while (readCache.size > cacheMaxEntries && readCache.size > 0) {
+      const oldestKey = readCache.keys().next().value;
+      readCache.delete(oldestKey);
+    }
+  },
+};
+
+async function sheetsFetch(url, token, init) {
+  return resilientFetch(url, token, init, { serviceName: 'Google Sheets' });
 }
 
 function encodeRange(tab, range) {
@@ -95,20 +156,75 @@ function isValidISODate(iso) {
   );
 }
 
-async function tabExists(sheetId, tabName, token) {
-  const url = `${SHEETS_API_BASE}/${sheetId}?fields=sheets(properties(title))`;
-  const data = await sheetsFetch(url, token);
-  return (data.sheets ?? []).some((s) => s.properties?.title === tabName);
+async function getTabMap(sheetId, token, { fresh = false } = {}) {
+  const key = callerKey(token, 'tabs', sheetId);
+  const fetchTabs = async () => {
+    const url = `${SHEETS_API_BASE}/${sheetId}?fields=sheets(properties(sheetId,title))`;
+    const data = await sheetsFetch(url, token);
+    const map = new Map();
+    for (const s of data.sheets ?? []) {
+      const title = s.properties?.title;
+      const numericId = s.properties?.sheetId;
+      if (title !== undefined && numericId !== undefined) {
+        map.set(title, numericId);
+      }
+    }
+    return map;
+  };
+  if (fresh) {
+    const map = await fetchTabs();
+    setCached(key, map);
+    return map;
+  }
+  return coalesceRead(key, fetchTabs);
+}
+
+async function tabExists(sheetId, tabName, token, opts) {
+  const tabs = await getTabMap(sheetId, token, opts);
+  return tabs.has(tabName);
 }
 
 async function getNumericSheetId(sheetId, tabName, token) {
-  const url = `${SHEETS_API_BASE}/${sheetId}?fields=sheets(properties(sheetId,title))`;
-  const data = await sheetsFetch(url, token);
-  const sheet = (data.sheets ?? []).find((s) => s.properties?.title === tabName);
-  if (sheet?.properties?.sheetId === undefined) {
+  // The stored list may be older than the tab, so a miss is checked once with Google.
+  const numericId =
+    (await getTabMap(sheetId, token)).get(tabName) ??
+    (await getTabMap(sheetId, token, { fresh: true })).get(tabName);
+  if (numericId === undefined) {
     throw new SheetsError(404, `Tab not found: ${tabName}`);
   }
-  return sheet.properties.sheetId;
+  return numericId;
+}
+
+async function getTabValues(sheetId, tabName, range, token) {
+  try {
+    return await getValues(sheetId, tabName, range, token);
+  } catch (err) {
+    if (err instanceof SheetsError && err.status === 400) {
+      if (!(await tabExists(sheetId, tabName, token, { fresh: true }))) {
+        throw new SheetsError(404, `Employee tab not found: ${tabName}`);
+      }
+    }
+    throw err;
+  }
+}
+
+function computeWeekStarts(dates) {
+  const uniqueDates = new Set();
+  for (const d of dates) {
+    if (d) uniqueDates.add(d);
+  }
+  const sundays = new Set();
+  for (const dateStr of uniqueDates) {
+    const [y, m, d] = dateStr.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    const dow = dt.getUTCDay(); // 0 = Sunday
+    dt.setUTCDate(dt.getUTCDate() - dow);
+    const yy = dt.getUTCFullYear();
+    const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+    const dd = String(dt.getUTCDate()).padStart(2, '0');
+    sundays.add(`${yy}-${mm}-${dd}`);
+  }
+  return Array.from(sundays).sort((a, b) => b.localeCompare(a));
 }
 
 // Apostrophe-prefix forces Sheets to store the cell as text. We need this for
@@ -151,51 +267,47 @@ async function getValues(sheetId, tabName, range, token) {
 }
 
 export async function listEmployees(sheetId, token) {
-  const key = cacheKey('employees', sheetId);
-  const cached = getCached(key);
-  if (cached) return cached;
-  const rows = await getValues(sheetId, CONFIG_TAB, 'A:E', token);
-  if (rows.length <= 1) return [];
-  const list = rows
-    .slice(1)
-    .map((row) => ({
-      tabName: row[0] ?? '',
-      displayName: row[1] ?? '',
-      active: String(row[2] ?? '').toUpperCase() === 'TRUE',
-      color: row[3] ?? '',
-      sortOrder: Number.parseInt(row[4] ?? '0', 10) || 0,
-    }))
-    .filter((e) => e.tabName && e.displayName)
-    .sort((a, b) => a.sortOrder - b.sortOrder);
-  setCached(key, list);
-  return list;
+  const key = callerKey(token, 'employees', sheetId);
+  return coalesceRead(key, async () => {
+    const rows = await getValues(sheetId, CONFIG_TAB, 'A:E', token);
+    if (rows.length <= 1) return [];
+    return rows
+      .slice(1)
+      .map((row) => ({
+        tabName: row[0] ?? '',
+        displayName: row[1] ?? '',
+        active: String(row[2] ?? '').toUpperCase() === 'TRUE',
+        color: row[3] ?? '',
+        sortOrder: Number.parseInt(row[4] ?? '0', 10) || 0,
+      }))
+      .filter((e) => e.tabName && e.displayName)
+      .sort((a, b) => a.sortOrder - b.sortOrder);
+  });
 }
 
-export async function readSlots(sheetId, tabName, token) {
-  const key = cacheKey('slots', sheetId, tabName);
-  const cached = getCached(key);
-  if (cached) return cached;
-  if (!(await tabExists(sheetId, tabName, token))) {
-    throw new SheetsError(404, `Employee tab not found: ${tabName}`);
-  }
-  const rows = await getValues(sheetId, tabName, 'A:G', token);
-  const slots = [];
-  for (let i = 1; i < rows.length; i++) {
-    const row = rows[i];
-    if (!row || !row[0]) continue;
-    slots.push({
-      rowIndex: i + 1,
-      date: row[0],
-      day: row[1] ?? dayAbbrevForISO(row[0]),
-      slotType: row[2] === 'break' ? 'break' : 'work',
-      start: normalizeStoredTime(row[3] ?? ''),
-      end: normalizeStoredTime(row[4] ?? ''),
-      hours: Number.parseFloat(row[5] ?? '0') || 0,
-      notes: row[6] ?? '',
-    });
-  }
-  setCached(key, slots);
-  return slots;
+export async function readSlots(sheetId, tabName, token, options = {}) {
+  const key = callerKey(token, 'slots', sheetId, tabName);
+  // A write has to find rows by where they are now, not by an answer up to 30 s old.
+  if (options?.bypassCache) bustTabCache(sheetId, tabName);
+  return coalesceRead(key, async () => {
+    const rows = await getTabValues(sheetId, tabName, 'A:G', token);
+    const slots = [];
+    for (let i = 1; i < rows.length; i++) {
+      const row = rows[i];
+      if (!row || !row[0]) continue;
+      slots.push({
+        rowIndex: i + 1,
+        date: row[0],
+        day: row[1] ?? dayAbbrevForISO(row[0]),
+        slotType: row[2] === 'break' ? 'break' : 'work',
+        start: normalizeStoredTime(row[3] ?? ''),
+        end: normalizeStoredTime(row[4] ?? ''),
+        hours: Number.parseFloat(row[5] ?? '0') || 0,
+        notes: row[6] ?? '',
+      });
+    }
+    return slots;
+  });
 }
 
 export async function readSlotsInWeek(sheetId, tabName, weekStartISO, token) {
@@ -208,33 +320,48 @@ export async function readSlotsInWeek(sheetId, tabName, weekStartISO, token) {
 }
 
 export async function listWeekStarts(sheetId, tabName, token) {
-  const slots = await readSlots(sheetId, tabName, token);
-  const sundays = new Set();
-  for (const s of slots) {
-    const [y, m, d] = s.date.split('-').map(Number);
-    const dt = new Date(Date.UTC(y, m - 1, d));
-    const dow = dt.getUTCDay(); // 0 = Sunday
-    dt.setUTCDate(dt.getUTCDate() - dow);
-    const yy = dt.getUTCFullYear();
-    const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
-    const dd = String(dt.getUTCDate()).padStart(2, '0');
-    sundays.add(`${yy}-${mm}-${dd}`);
+  const weeksKey = callerKey(token, 'weeks', sheetId, tabName);
+  const cachedWeeks = getCached(weeksKey);
+  if (cachedWeeks !== null) return cachedWeeks;
+
+  const slotsKey = callerKey(token, 'slots', sheetId, tabName);
+  const cachedSlots = getCached(slotsKey);
+  if (cachedSlots !== null) {
+    const weeks = computeWeekStarts(cachedSlots.map((s) => s.date));
+    setCached(weeksKey, weeks);
+    return weeks;
   }
-  return Array.from(sundays).sort((a, b) => b.localeCompare(a));
+
+  return coalesceRead(weeksKey, async () => {
+    const inFlightSlots = inFlightReads.get(slotsKey);
+    if (inFlightSlots) {
+      const slots = await inFlightSlots.promise;
+      return computeWeekStarts(slots.map((s) => s.date));
+    }
+    const rows = await getTabValues(sheetId, tabName, 'A2:A', token);
+    const dates = [];
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (!row || !row[0]) continue;
+      dates.push(row[0]);
+    }
+    return computeWeekStarts(dates);
+  });
 }
 
 /** Upsert slots by (date, slotType, start). Caller must hold a per-(sheet,tab) mutex. */
 export async function upsertSlots(sheetId, tabName, slots, token) {
-  if (!(await tabExists(sheetId, tabName, token))) {
-    throw new SheetsError(404, `Employee tab not found: ${tabName}`);
-  }
-  const existing = await readSlots(sheetId, tabName, token);
+  const existing = await readSlots(sheetId, tabName, token, { bypassCache: true });
   const byKey = new Map();
   for (const s of existing) byKey.set(`${s.date}|${s.slotType}|${s.start}`, s);
 
+  // The same key twice in one request: the last one counts, as it would in two requests.
+  const wanted = new Map();
+  for (const s of slots) wanted.set(`${s.date}|${s.slotType}|${s.start}`, s);
+
   const updates = [];
   const appends = [];
-  for (const s of slots) {
+  for (const s of wanted.values()) {
     const day = s.day || dayAbbrevForISO(s.date);
     const row = [
       s.date,
@@ -256,28 +383,38 @@ export async function upsertSlots(sheetId, tabName, slots, token) {
     }
   }
 
+  const writePromises = [];
   if (updates.length > 0) {
-    await sheetsFetch(
-      `${SHEETS_API_BASE}/${sheetId}/values:batchUpdate`,
-      token,
-      {
-        method: 'POST',
-        body: JSON.stringify({ valueInputOption: 'USER_ENTERED', data: updates }),
-      },
+    writePromises.push(
+      sheetsFetch(
+        `${SHEETS_API_BASE}/${sheetId}/values:batchUpdate`,
+        token,
+        {
+          method: 'POST',
+          body: JSON.stringify({ valueInputOption: 'USER_ENTERED', data: updates }),
+        },
+      ),
     );
   }
   if (appends.length > 0) {
-    await sheetsFetch(
-      `${SHEETS_API_BASE}/${sheetId}/values/${encodeRange(tabName, 'A:G')}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
-      token,
-      {
-        method: 'POST',
-        body: JSON.stringify({ values: appends }),
-      },
+    writePromises.push(
+      sheetsFetch(
+        `${SHEETS_API_BASE}/${sheetId}/values/${encodeRange(tabName, 'A:G')}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
+        token,
+        {
+          method: 'POST',
+          body: JSON.stringify({ values: appends }),
+        },
+      ),
     );
   }
+  // Wait for both, also when one fails: the caller's lock may only open once
+  // nothing is still on its way to the sheet.
+  const results = await Promise.allSettled(writePromises);
+  bustTabCache(sheetId, tabName);
+  const failed = results.find((r) => r.status === 'rejected');
+  if (failed) throw failed.reason;
 
-  bustCache(cacheKey('slots', sheetId, tabName));
   return {
     updated: updates.length,
     appended: appends.length,
@@ -303,10 +440,7 @@ export async function upsertSlots(sheetId, tabName, slots, token) {
  * any current row (already gone, never existed, or typo).
  */
 export async function deleteSlots(sheetId, tabName, keys, token) {
-  if (!(await tabExists(sheetId, tabName, token))) {
-    throw new SheetsError(404, `Employee tab not found: ${tabName}`);
-  }
-  const existing = await readSlots(sheetId, tabName, token);
+  const existing = await readSlots(sheetId, tabName, token, { bypassCache: true });
   const byKey = new Map();
   for (const s of existing) {
     byKey.set(`${s.date}|${s.slotType}|${s.start}`, s);
@@ -316,8 +450,8 @@ export async function deleteSlots(sheetId, tabName, keys, token) {
   const missed = [];
   for (const k of keys) {
     const m = byKey.get(`${k.date}|${k.slotType}|${k.start}`);
-    if (m) matched.push(m);
-    else missed.push(k);
+    if (!m) missed.push(k);
+    else if (!matched.includes(m)) matched.push(m);
   }
 
   if (matched.length === 0) {
@@ -342,7 +476,7 @@ export async function deleteSlots(sheetId, tabName, keys, token) {
     body: JSON.stringify({ requests }),
   });
 
-  bustCache(cacheKey('slots', sheetId, tabName));
+  bustTabCache(sheetId, tabName);
   return { deleted: matched.length, missed };
 }
 
@@ -352,7 +486,6 @@ export async function deleteSlots(sheetId, tabName, keys, token) {
 // with the React UI for everything related to employees.
 // ============================================================
 
-const CONFIG_HEADER = ['tabName', 'displayName', 'active', 'color', 'sortOrder'];
 const EMPLOYEE_HEADER = ['date', 'day', 'slotType', 'start', 'end', 'hours', 'notes'];
 const TAB_NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
@@ -395,12 +528,15 @@ export async function createEmployee(sheetId, input, token) {
     throw new SheetsError(400, 'displayName is required');
   }
 
-  const existingRows = await getValues(sheetId, CONFIG_TAB, 'A:E', token);
+  const [existingRows, tabMap] = await Promise.all([
+    getValues(sheetId, CONFIG_TAB, 'A:E', token),
+    getTabMap(sheetId, token, { fresh: true }),
+  ]);
   const existing = readEmployees(existingRows);
   if (existing.some((e) => e.tabName === tabName)) {
     throw new SheetsError(409, `Employee already exists: ${tabName}`);
   }
-  if (await tabExists(sheetId, tabName, token)) {
+  if (tabMap.has(tabName)) {
     throw new SheetsError(
       409,
       `Sheet tab "${tabName}" already exists — pick a different tabName`,
@@ -416,34 +552,49 @@ export async function createEmployee(sheetId, input, token) {
         ? Math.max(...existing.map((e) => e.sortOrder)) + 1
         : 1;
 
-  // 1. addSheet for the per-employee tab.
-  await sheetsFetch(`${SHEETS_API_BASE}/${sheetId}:batchUpdate`, token, {
+  // 1. The employee's tab with its header row, in one request: a tab without a
+  // header would take its first entry in row 1, which is never read as an entry.
+  const usedIds = new Set(tabMap.values());
+  let newSheetId;
+  do {
+    newSheetId = 1 + Math.floor(Math.random() * 2_000_000_000);
+  } while (usedIds.has(newSheetId));
+  const addRes = await sheetsFetch(`${SHEETS_API_BASE}/${sheetId}:batchUpdate`, token, {
     method: 'POST',
     body: JSON.stringify({
       requests: [
         {
           addSheet: {
             properties: {
+              sheetId: newSheetId,
               title: tabName,
               gridProperties: { rowCount: 1000, columnCount: EMPLOYEE_HEADER.length },
             },
+          },
+        },
+        {
+          updateCells: {
+            start: { sheetId: newSheetId, rowIndex: 0, columnIndex: 0 },
+            rows: [
+              { values: EMPLOYEE_HEADER.map((h) => ({ userEnteredValue: { stringValue: h } })) },
+            ],
+            fields: 'userEnteredValue',
           },
         },
       ],
     }),
   });
 
-  // 2. Header row on the new tab.
-  await sheetsFetch(
-    `${SHEETS_API_BASE}/${sheetId}/values/${encodeRange(tabName, 'A1:G1')}?valueInputOption=USER_ENTERED`,
-    token,
-    {
-      method: 'PUT',
-      body: JSON.stringify({ values: [EMPLOYEE_HEADER] }),
-    },
-  );
+  const tabsKey = cacheKey('tabs', sheetId);
+  bustCache(tabsKey);
+  const createdSheetId = addRes?.replies?.[0]?.addSheet?.properties?.sheetId;
+  if (createdSheetId !== undefined) {
+    const updatedMap = new Map(tabMap);
+    updatedMap.set(tabName, createdSheetId);
+    setCached(callerKey(token, 'tabs', sheetId), updatedMap);
+  }
 
-  // 3. Append the `_Config` row.
+  // 2. Register the employee in `_Config`.
   await sheetsFetch(
     `${SHEETS_API_BASE}/${sheetId}/values/${encodeRange(CONFIG_TAB, 'A:E')}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
     token,
@@ -534,21 +685,21 @@ export async function reorderEmployees(sheetId, orderedTabNames, token) {
     method: 'POST',
     body: JSON.stringify({ valueInputOption: 'USER_ENTERED', data }),
   });
+  bustCache(cacheKey('employees', sheetId));
   return { applied };
 }
 
 /**
- * Rename the title of a sheet tab (internal helper).
+ * Rename the title of a sheet tab by its numeric sheetId (internal helper).
  */
-async function renameSheetTab(sheetId, oldTitle, newTitle, token) {
-  const numeric = await getNumericSheetId(sheetId, oldTitle, token);
+async function renameSheetTabById(sheetId, numericSheetId, newTitle, token) {
   await sheetsFetch(`${SHEETS_API_BASE}/${sheetId}:batchUpdate`, token, {
     method: 'POST',
     body: JSON.stringify({
       requests: [
         {
           updateSheetProperties: {
-            properties: { sheetId: numeric, title: newTitle },
+            properties: { sheetId: numericSheetId, title: newTitle },
             fields: 'title',
           },
         },
@@ -562,23 +713,39 @@ async function renameSheetTab(sheetId, oldTitle, newTitle, token) {
  * Mirrors the frontend sheetsApi.ts renameEmployee.
  * Supports "repair" when tab was manually renamed outside the app.
  */
-export async function renameEmployee(sheetId, oldTabName, newTabName, newDisplayName, token) {
+export async function renameEmployee(sheetId, oldTabName, newTabName, newDisplayName, token, patch = {}) {
   const trimmedNewTab = String(newTabName ?? '').trim();
-  const trimmedDisplay = String(newDisplayName ?? '').trim();
 
   if (!TAB_NAME_RE.test(trimmedNewTab)) {
-    const err = new SheetsError(400, `tabName must be lowercase a-z0-9 + hyphens, start with alnum, ≤ 63 chars (got: "${trimmedNewTab}")`);
-    throw err;
+    throw new SheetsError(
+      400,
+      `tabName must be lowercase a-z0-9 + hyphens, start with alnum, ≤ 63 chars (got: "${trimmedNewTab}")`,
+    );
   }
-  if (!trimmedDisplay) {
+  if (newDisplayName !== undefined && !String(newDisplayName).trim()) {
     throw new SheetsError(400, 'displayName is required');
   }
 
-  const configRows = await getValues(sheetId, CONFIG_TAB, 'A:E', token);
+  const isTabRename = trimmedNewTab !== oldTabName;
+  const [configRows, tabMap] = isTabRename
+    ? await Promise.all([
+        getValues(sheetId, CONFIG_TAB, 'A:E', token),
+        getTabMap(sheetId, token, { fresh: true }),
+      ])
+    : [await getValues(sheetId, CONFIG_TAB, 'A:E', token), null];
+
   const existing = readEmployees(configRows);
   const found = existing.find((e) => e.tabName === oldTabName);
   if (!found) {
     throw new SheetsError(404, `Employee not found in _Config: ${oldTabName}`);
+  }
+
+  const trimmedDisplay =
+    newDisplayName !== undefined
+      ? String(newDisplayName).trim()
+      : String(found.displayName ?? '').trim();
+  if (!trimmedDisplay) {
+    throw new SheetsError(400, 'displayName is required');
   }
 
   const otherTabs = existing.filter((e) => e.tabName !== oldTabName).map((e) => e.tabName);
@@ -586,15 +753,15 @@ export async function renameEmployee(sheetId, oldTabName, newTabName, newDisplay
     throw new SheetsError(409, `Employee already exists: ${trimmedNewTab}`);
   }
 
-  if (trimmedNewTab !== oldTabName) {
-    const hasOld = await tabExists(sheetId, oldTabName, token);
-    // tabExists only checks title match; to check new without full list we peek via properties
-    const propsUrl = `${SHEETS_API_BASE}/${sheetId}?fields=sheets(properties(title))`;
-    const props = await sheetsFetch(propsUrl, token);
-    const hasNew = (props.sheets ?? []).some((s) => s.properties?.title === trimmedNewTab);
+  if (isTabRename) {
+    const hasOld = tabMap.has(oldTabName);
+    const hasNew = tabMap.has(trimmedNewTab);
 
     if (hasNew && hasOld) {
-      throw new SheetsError(409, `Both "${oldTabName}" and "${trimmedNewTab}" tabs exist. Resolve manually.`);
+      throw new SheetsError(
+        409,
+        `Both "${oldTabName}" and "${trimmedNewTab}" tabs exist. Resolve manually.`,
+      );
     }
     if (!hasOld && !hasNew) {
       throw new SheetsError(404, `Neither tab exists`);
@@ -602,21 +769,28 @@ export async function renameEmployee(sheetId, oldTabName, newTabName, newDisplay
     if (hasNew && !hasOld) {
       // repair mode: tab title already updated outside, just fix _Config
     } else if (hasOld && !hasNew) {
-      await renameSheetTab(sheetId, oldTabName, trimmedNewTab, token);
+      const numericSheetId = tabMap.get(oldTabName);
+      await renameSheetTabById(sheetId, numericSheetId, trimmedNewTab, token);
+      const tabsKey = cacheKey('tabs', sheetId);
+      bustCache(tabsKey);
+      const updatedMap = new Map(tabMap);
+      updatedMap.delete(oldTabName);
+      updatedMap.set(trimmedNewTab, numericSheetId);
+      setCached(callerKey(token, 'tabs', sheetId), updatedMap);
     }
   }
 
-  // Update _Config row (lookup by old, write new tab+display + preserve rest)
-  // Re-read to get current rowIndex (in case)
-  const rows2 = await getValues(sheetId, CONFIG_TAB, 'A:E', token);
-  const existing2 = readEmployees(rows2);
-  const targetRow = existing2.find((e) => e.tabName === oldTabName);
-  if (!targetRow) {
-    throw new SheetsError(404, `Employee row disappeared during rename: ${oldTabName}`);
-  }
+  const active = patch.active !== undefined ? Boolean(patch.active) : found.active;
+  const color = patch.color !== undefined ? String(patch.color) : found.color;
+  const sortOrder =
+    patch.sortOrder !== undefined && Number.isFinite(Number(patch.sortOrder))
+      ? Number(patch.sortOrder)
+      : found.sortOrder;
 
+  // Update _Config row strictly after updateSheetProperties so a failed tab
+  // rename never writes a broken tab name to _Config.
   await sheetsFetch(
-    `${SHEETS_API_BASE}/${sheetId}/values/${encodeRange(CONFIG_TAB, `A${targetRow.rowIndex}:E${targetRow.rowIndex}`)}?valueInputOption=USER_ENTERED`,
+    `${SHEETS_API_BASE}/${sheetId}/values/${encodeRange(CONFIG_TAB, `A${found.rowIndex}:E${found.rowIndex}`)}?valueInputOption=USER_ENTERED`,
     token,
     {
       method: 'PUT',
@@ -624,24 +798,24 @@ export async function renameEmployee(sheetId, oldTabName, newTabName, newDisplay
         values: [[
           trimmedNewTab,
           trimmedDisplay,
-          targetRow.active ? 'TRUE' : 'FALSE',
-          targetRow.color,
-          String(targetRow.sortOrder),
+          active ? 'TRUE' : 'FALSE',
+          color,
+          String(sortOrder),
         ]],
       }),
     },
   );
 
   bustCache(cacheKey('employees', sheetId));
-  bustCache(cacheKey('slots', sheetId, oldTabName));
-  if (trimmedNewTab !== oldTabName) {
-    bustCache(cacheKey('slots', sheetId, trimmedNewTab));
+  bustTabCache(sheetId, oldTabName);
+  if (isTabRename) {
+    bustTabCache(sheetId, trimmedNewTab);
   }
   return {
     tabName: trimmedNewTab,
     displayName: trimmedDisplay,
-    active: targetRow.active,
-    color: targetRow.color,
-    sortOrder: targetRow.sortOrder,
+    active,
+    color,
+    sortOrder,
   };
 }

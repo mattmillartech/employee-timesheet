@@ -1,4 +1,4 @@
-import { Fragment } from 'react';
+import { Fragment, type JSX } from 'react';
 import { ChevronDown } from 'lucide-react';
 import clsx from 'clsx';
 import type { Employee } from '@/types';

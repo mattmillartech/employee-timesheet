@@ -11,7 +11,12 @@ if (!rootEl) throw new Error('Root element #root not found in index.html');
 
 ReactDOM.createRoot(rootEl).render(
   <React.StrictMode>
-    <BrowserRouter>
+    <BrowserRouter
+      future={{
+        v7_startTransition: true,
+        v7_relativeSplatPath: true,
+      }}
+    >
       <AuthProvider>
         <SheetProvider>
           <App />

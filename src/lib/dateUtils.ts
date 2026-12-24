@@ -3,15 +3,12 @@ import {
   addMonths,
   addYears,
   eachDayOfInterval,
-  endOfDay,
   endOfMonth,
   endOfWeek,
   endOfYear,
   format,
-  isSameDay,
   isValid,
   parseISO,
-  startOfDay,
   startOfMonth,
   startOfWeek,
   startOfYear,
@@ -72,42 +69,12 @@ export function saturdayOf(d: Date): Date {
   return endOfWeek(d, { weekStartsOn: WEEK_STARTS_ON });
 }
 
-export function weekDays(sunday: Date): Date[] {
-  return eachDayOfInterval({ start: sunday, end: addDays(sunday, 6) });
-}
-
 export function formatWeekRange(sunday: Date): string {
   const sat = addDays(sunday, 6);
   const startLabel = format(sunday, 'MMM d');
   const endLabel =
     sunday.getMonth() === sat.getMonth() ? format(sat, 'd, yyyy') : format(sat, 'MMM d, yyyy');
   return `${startLabel} – ${endLabel}`;
-}
-
-export function rangeBounds(
-  kind: RangeKind,
-  anchor: Date,
-): { start: Date; end: Date } {
-  switch (kind) {
-    case 'week': {
-      const start = sundayOf(anchor);
-      return { start, end: saturdayOf(start) };
-    }
-    case 'month':
-      return { start: startOfMonth(anchor), end: endOfMonth(anchor) };
-    case 'year':
-      return { start: startOfYear(anchor), end: endOfYear(anchor) };
-    case 'all':
-      // "All time" — caller picks actual data bounds; return a very wide window.
-      return {
-        start: parseISO('2000-01-01'),
-        end: endOfYear(addYears(anchor, 10)),
-      };
-    default: {
-      const _exhaustive: never = kind;
-      throw new Error(`Unknown range kind: ${String(_exhaustive)}`);
-    }
-  }
 }
 
 export function shiftRange(kind: RangeKind, anchor: Date, direction: -1 | 1): Date {
@@ -130,12 +97,9 @@ export function shiftRange(kind: RangeKind, anchor: Date, direction: -1 | 1): Da
 export {
   addDays,
   eachDayOfInterval,
-  endOfDay,
   endOfMonth,
   endOfYear,
   format,
-  isSameDay,
-  startOfDay,
   startOfMonth,
   startOfWeek,
   startOfYear,

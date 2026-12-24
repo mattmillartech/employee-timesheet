@@ -1,4 +1,4 @@
-import { SheetsApiError } from './sheetsApi';
+import { resilientFetch, SheetsApiError } from './resilientFetch';
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_BASE = 'https://www.googleapis.com/upload/drive/v3';
@@ -27,30 +27,16 @@ type DriveFile = {
 };
 
 async function driveFetch<T>(path: string, token: string): Promise<T> {
-  const response = await fetch(`${DRIVE_API_BASE}${path}`, {
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
+  return resilientFetch<T>(
+    `${DRIVE_API_BASE}${path}`,
+    token,
+    {
+      headers: {
+        'Content-Type': 'application/json',
+      },
     },
-  });
-  const bodyText = await response.text();
-  let parsed: unknown = null;
-  if (bodyText) {
-    try {
-      parsed = JSON.parse(bodyText);
-    } catch {
-      parsed = bodyText;
-    }
-  }
-  if (!response.ok) {
-    const message =
-      (typeof parsed === 'object' &&
-        parsed !== null &&
-        (parsed as { error?: { message?: string } }).error?.message) ||
-      `Drive API ${response.status}`;
-    throw new SheetsApiError(response.status, message, parsed);
-  }
-  return parsed as T;
+    { serviceName: 'Google Drive' },
+  );
 }
 
 /**
@@ -95,19 +81,16 @@ export async function readAppPrefs(
   const data = await driveFetch<{ files?: { id: string; name: string }[] }>(path, token);
   const file = data.files?.[0];
   if (!file) return null;
-  // Fetch the file body. `cache: 'no-store'` matches the rest of the app's
-  // mutation-adjacent reads — we don't want a stale prefs body served from
-  // disk cache after another device just updated it.
-  const res = await fetch(`${DRIVE_API_BASE}/files/${file.id}?alt=media`, {
-    headers: { Authorization: `Bearer ${token}` },
-    cache: 'no-store',
-  });
-  if (!res.ok) {
-    // File exists but we can't read it. Return the fileId so a subsequent
-    // write PATCHes it instead of creating a duplicate.
-    return { prefs: {}, fileId: file.id };
-  }
-  const text = await res.text();
+  // Fetch the file body via resilientFetch (includes AbortController timeout,
+  // cache: 'no-store', and bounded retry on transient 429/5xx).
+  // A failed read is thrown, never taken for empty prefs: the caller would write
+  // this browser's own choice over the saved one.
+  const text = await resilientFetch<string>(
+    `${DRIVE_API_BASE}/files/${file.id}?alt=media`,
+    token,
+    undefined,
+    { serviceName: 'Google Drive', responseType: 'text' },
+  );
   if (!text) return { prefs: {}, fileId: file.id };
   try {
     return { prefs: JSON.parse(text) as AppPrefs, fileId: file.id };
@@ -134,22 +117,18 @@ export async function writeAppPrefs(
   const body = JSON.stringify(prefs);
   if (existingFileId) {
     const url = `${DRIVE_UPLOAD_BASE}/files/${existingFileId}?uploadType=media`;
-    const res = await fetch(url, {
-      method: 'PATCH',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'Content-Type': PREFS_MIME,
+    await resilientFetch(
+      url,
+      token,
+      {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': PREFS_MIME,
+        },
+        body,
       },
-      body,
-      cache: 'no-store',
-    });
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new SheetsApiError(
-        res.status,
-        `Drive prefs PATCH failed: ${errText.slice(0, 200) || res.status}`,
-      );
-    }
+      { serviceName: 'Google Drive' },
+    );
     return existingFileId;
   }
   // Multipart create — metadata + body in a single request.
@@ -163,27 +142,19 @@ export async function writeAppPrefs(
     `Content-Type: ${PREFS_MIME}\r\n\r\n` +
     `${body}\r\n` +
     `--${boundary}--`;
-  const res = await fetch(
+  const created = await resilientFetch<{ id?: string }>(
     `${DRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id`,
+    token,
     {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${token}`,
         'Content-Type': `multipart/related; boundary=${boundary}`,
       },
       body: multipart,
-      cache: 'no-store',
     },
+    { serviceName: 'Google Drive' },
   );
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new SheetsApiError(
-      res.status,
-      `Drive prefs create failed: ${errText.slice(0, 200) || res.status}`,
-    );
-  }
-  const created = (await res.json()) as { id?: string };
-  if (!created.id) {
+  if (!created?.id) {
     throw new SheetsApiError(500, 'Drive prefs create returned no id');
   }
   return created.id;

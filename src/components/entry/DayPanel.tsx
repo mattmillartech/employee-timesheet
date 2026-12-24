@@ -1,3 +1,4 @@
+import type { JSX } from 'react';
 import { Plus, Coffee } from 'lucide-react';
 import { SlotRow } from './SlotRow';
 import { formatHours } from '@/lib/timeUtils';
