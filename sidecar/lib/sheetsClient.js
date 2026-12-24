@@ -4,12 +4,19 @@
 // locking + zod-validated upsert-by-key semantics on top of the raw Sheets
 // REST API. It's safe to run anywhere by anyone.
 
+import { createHash } from 'node:crypto';
+
 const SHEETS_API_BASE = 'https://sheets.googleapis.com/v4/spreadsheets';
 const CONFIG_TAB = '_Config';
 const DAY_ABBREV = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
 // Simple in-memory LRU + TTL cache for read operations to reduce Sheets API
 // quota usage. 30s TTL, bounded capacity, busted on mutations.
+//
+// Google decides who may read a sheet, so a stored answer may only go back to
+// the token Google gave it to. The caller's token (as a hash, so the map never
+// holds a usable token) is therefore the last part of every key. Last, because
+// a mutation busts by the leading parts and must clear every caller.
 const readCache = new Map();
 const inFlightReads = new Map();
 const CACHE_TTL_MS = 30000;
@@ -18,6 +25,9 @@ let cacheMaxEntries = DEFAULT_CACHE_MAX_ENTRIES;
 
 function cacheKey(...parts) {
   return parts.map(p => String(p || '')).join('::');
+}
+function callerKey(token, ...parts) {
+  return cacheKey(...parts, createHash('sha256').update(String(token ?? '')).digest('hex'));
 }
 function getCached(key) {
   const item = readCache.get(key);
@@ -44,11 +54,15 @@ function setCached(key, value) {
   }
 }
 function bustCache(key) {
-  readCache.delete(key);
-  const inflight = inFlightReads.get(key);
-  if (inflight) {
-    inflight.invalidated = true;
-    inFlightReads.delete(key);
+  const covers = k => k === key || k.startsWith(`${key}::`);
+  for (const k of readCache.keys()) {
+    if (covers(k)) readCache.delete(k);
+  }
+  for (const [k, inflight] of inFlightReads) {
+    if (covers(k)) {
+      inflight.invalidated = true;
+      inFlightReads.delete(k);
+    }
   }
 }
 function bustTabCache(sheetId, tabName) {
@@ -84,6 +98,7 @@ export const _internal = {
   readCache,
   inFlightReads,
   cacheKey,
+  callerKey,
   bustCache,
   resetCache() {
     readCache.clear();
@@ -165,7 +180,7 @@ function isValidISODate(iso) {
 }
 
 async function getTabMap(sheetId, token, { fresh = false } = {}) {
-  const key = cacheKey('tabs', sheetId);
+  const key = callerKey(token, 'tabs', sheetId);
   const fetchTabs = async () => {
     const url = `${SHEETS_API_BASE}/${sheetId}?fields=sheets(properties(sheetId,title))`;
     const data = await sheetsFetch(url, token);
@@ -273,7 +288,7 @@ async function getValues(sheetId, tabName, range, token) {
 }
 
 export async function listEmployees(sheetId, token) {
-  const key = cacheKey('employees', sheetId);
+  const key = callerKey(token, 'employees', sheetId);
   return coalesceRead(key, async () => {
     const rows = await getValues(sheetId, CONFIG_TAB, 'A:E', token);
     if (rows.length <= 1) return [];
@@ -292,7 +307,7 @@ export async function listEmployees(sheetId, token) {
 }
 
 export async function readSlots(sheetId, tabName, token) {
-  const key = cacheKey('slots', sheetId, tabName);
+  const key = callerKey(token, 'slots', sheetId, tabName);
   return coalesceRead(key, async () => {
     const rows = await getTabValues(sheetId, tabName, 'A:G', token);
     const slots = [];
@@ -324,11 +339,11 @@ export async function readSlotsInWeek(sheetId, tabName, weekStartISO, token) {
 }
 
 export async function listWeekStarts(sheetId, tabName, token) {
-  const weeksKey = cacheKey('weeks', sheetId, tabName);
+  const weeksKey = callerKey(token, 'weeks', sheetId, tabName);
   const cachedWeeks = getCached(weeksKey);
   if (cachedWeeks !== null) return cachedWeeks;
 
-  const slotsKey = cacheKey('slots', sheetId, tabName);
+  const slotsKey = callerKey(token, 'slots', sheetId, tabName);
   const cachedSlots = getCached(slotsKey);
   if (cachedSlots !== null) {
     const weeks = computeWeekStarts(cachedSlots.map((s) => s.date));
@@ -573,7 +588,7 @@ export async function createEmployee(sheetId, input, token) {
   if (createdSheetId !== undefined) {
     const updatedMap = new Map(tabMap);
     updatedMap.set(tabName, createdSheetId);
-    setCached(tabsKey, updatedMap);
+    setCached(callerKey(token, 'tabs', sheetId), updatedMap);
   }
 
   // 2 & 3. Header row on the new tab + append the `_Config` row in parallel.
@@ -767,7 +782,7 @@ export async function renameEmployee(sheetId, oldTabName, newTabName, newDisplay
       const updatedMap = new Map(tabMap);
       updatedMap.delete(oldTabName);
       updatedMap.set(trimmedNewTab, numericSheetId);
-      setCached(tabsKey, updatedMap);
+      setCached(callerKey(token, 'tabs', sheetId), updatedMap);
     }
   }
 

@@ -104,6 +104,12 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
   // Tracks the sheetId whose data is currently loaded, so the sheetId-change
   // effect below never redundantly reloads what the bootstrap just loaded.
   const loadedRef = useRef<string | null>(null);
+  // Deduplicates concurrent loadAllFor calls for the same sheetId (e.g. when
+  // Drive prefs and the sheetId effect race on a returning-user reload).
+  const inFlightLoadRef = useRef<{ sheetId: string; promise: Promise<void> } | null>(null);
+  // Tracks the most recently requested sheetId so a slower load for an older
+  // sheet cannot overwrite state for a newer authoritative sheet.
+  const latestRequestedSheetIdRef = useRef<string | null>(null);
 
   const setSheetId = useCallback(
     (id: string) => {
@@ -136,33 +142,59 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
 
   const loadAllFor = useCallback(async (id: string): Promise<void> => {
     if (!id) {
+      latestRequestedSheetIdRef.current = null;
+      loadedRef.current = null;
       setStatus('error');
       setError('No sheet ID configured.');
       return;
     }
+    if (loadedRef.current === id) {
+      return;
+    }
+    if (inFlightLoadRef.current?.sheetId === id) {
+      return inFlightLoadRef.current.promise;
+    }
+
+    latestRequestedSheetIdRef.current = id;
+    loadedRef.current = null;
     setStatus('loading');
     setError(null);
-    // Retry transient failures (cold sidecar, Google token not yet warm on
-    // first paint, Sheets API hiccup) before surfacing an error. These
-    // transients — not a hard failure — are what made the dashboard load
-    // empty / stick on "Waiting on sheet data" until a manual refresh (#1).
-    let lastErr: unknown = null;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      try {
-        const appSettings = await run((t) => ensureSettingsTab(id, t));
-        const list = await run((t) => getEmployees(id, t));
-        setSettings(appSettings);
-        setEmployees(list);
-        loadedRef.current = id;
-        setStatus('ready');
-        return;
-      } catch (err) {
-        lastErr = err;
-        await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+
+    const loadPromise = (async () => {
+      // Retry transient failures (cold sidecar, Google token not yet warm on
+      // first paint, Sheets API hiccup) before surfacing an error. These
+      // transients — not a hard failure — are what made the dashboard load
+      // empty / stick on "Waiting on sheet data" until a manual refresh (#1).
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (latestRequestedSheetIdRef.current !== id) return;
+        try {
+          const appSettings = await run((t) => ensureSettingsTab(id, t));
+          if (latestRequestedSheetIdRef.current !== id) return;
+          const list = await run((t) => getEmployees(id, t));
+          if (latestRequestedSheetIdRef.current !== id) return;
+          setSettings(appSettings);
+          setEmployees(list);
+          loadedRef.current = id;
+          setStatus('ready');
+          return;
+        } catch (err) {
+          lastErr = err;
+          if (latestRequestedSheetIdRef.current !== id) return;
+          await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+        }
       }
-    }
-    setStatus('error');
-    setError(lastErr instanceof Error ? lastErr.message : String(lastErr));
+      if (latestRequestedSheetIdRef.current !== id) return;
+      setStatus('error');
+      setError(lastErr instanceof Error ? lastErr.message : String(lastErr));
+    })().finally(() => {
+      if (inFlightLoadRef.current?.promise === loadPromise) {
+        inFlightLoadRef.current = null;
+      }
+    });
+
+    inFlightLoadRef.current = { sheetId: id, promise: loadPromise };
+    return loadPromise;
   }, [run]);
 
   const loadAll = useCallback((): Promise<void> => loadAllFor(sheetId), [loadAllFor, sheetId]);
@@ -205,12 +237,17 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
       setStatus('idle');
       setEmployees([]);
       prefsFileIdRef.current = null;
+      loadedRef.current = null;
+      inFlightLoadRef.current = null;
+      latestRequestedSheetIdRef.current = null;
       return;
     }
     let cancelled = false;
     void (async () => {
-      setStatus('loading');
-      setError(null);
+      if (loadedRef.current === null) {
+        setStatus('loading');
+        setError(null);
+      }
       try {
         // (1) Drive prefs — authoritative source of truth across devices.
         // Best-effort: if Drive can't be reached (e.g. silent token refresh

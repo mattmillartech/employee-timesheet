@@ -196,7 +196,7 @@ describe('Solution 1: listWeekStarts column-A fetch, deduplication, and caching'
     // 3. renameEmployee busts weeks cache for old tab.
     await renameEmployee(SHEET_ID, 'alice', 'alice-smith', 'Alice Smith', TOKEN);
     assert.equal(
-      _internal.readCache.has(_internal.cacheKey('weeks', SHEET_ID, 'alice')),
+      _internal.readCache.has(_internal.callerKey(TOKEN, 'weeks', SHEET_ID, 'alice')),
       false,
       'renameEmployee must invalidate old tab weeks cache',
     );
@@ -440,7 +440,7 @@ describe('Solution 2: Tab metadata cache and parallelized Sheets requests', () =
     assert.equal(maxPreflight, 2, 'preflight _Config and metadata reads must run in parallel');
     assert.equal(maxPostWrite, 2, 'header PUT and _Config append must run in parallel');
     assert.equal(
-      _internal.readCache.get(_internal.cacheKey('tabs', SHEET_ID)).value.get('bob'),
+      _internal.readCache.get(_internal.callerKey(TOKEN, 'tabs', SHEET_ID)).value.get('bob'),
       99,
       'tabs metadata cache should include newly created tab',
     );
@@ -717,7 +717,7 @@ describe('Solution 3: In-flight read coalescing, error recovery, invalidation, a
     })();
     assert.equal(staleResult[0].notes, 'stale');
     assert.equal(
-      _internal.readCache.has(_internal.cacheKey('slots', SHEET_ID, 'alice')),
+      _internal.readCache.has(_internal.callerKey(TOKEN, 'slots', SHEET_ID, 'alice')),
       false,
       'stale in-flight read must not write into readCache after bustCache',
     );
@@ -749,9 +749,9 @@ describe('Solution 3: In-flight read coalescing, error recovery, invalidation, a
     // Insert s4 -> s2 must be evicted, s1/s3/s4 retained.
     await listEmployees('s4', TOKEN);
     assert.equal(_internal.readCache.size, 3);
-    assert.equal(_internal.readCache.has(_internal.cacheKey('employees', 's2')), false);
-    assert.equal(_internal.readCache.has(_internal.cacheKey('employees', 's1')), true);
-    assert.equal(_internal.readCache.has(_internal.cacheKey('employees', 's3')), true);
-    assert.equal(_internal.readCache.has(_internal.cacheKey('employees', 's4')), true);
+    assert.equal(_internal.readCache.has(_internal.callerKey(TOKEN, 'employees', 's2')), false);
+    assert.equal(_internal.readCache.has(_internal.callerKey(TOKEN, 'employees', 's1')), true);
+    assert.equal(_internal.readCache.has(_internal.callerKey(TOKEN, 'employees', 's3')), true);
+    assert.equal(_internal.readCache.has(_internal.callerKey(TOKEN, 'employees', 's4')), true);
   });
 });
