@@ -13,6 +13,8 @@
 
 import express from 'express';
 import { Mutex } from 'async-mutex';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import {
   createEmployee,
@@ -65,16 +67,25 @@ app.use('/api', (req, res, next) => {
   next();
 });
 
-// Per-(sheetId, tabName) mutex map — prevents duplicate-append races when two
-// callers POST to the same sheet+tab with the same slot key at the same time.
-const mutexes = new Map();
-function mutexFor(key) {
-  let m = mutexes.get(key);
-  if (!m) {
-    m = new Mutex();
-    mutexes.set(key, m);
+// Per-(sheetId, tabName) reference-counted mutex map — prevents duplicate-append
+// races when two callers mutate the same sheet+tab at the same time, and evicts
+// idle mutex entries as soon as all queued callers finish.
+export const mutexes = new Map();
+export async function withMutex(key, fn) {
+  let entry = mutexes.get(key);
+  if (!entry) {
+    entry = { mutex: new Mutex(), pending: 0 };
+    mutexes.set(key, entry);
   }
-  return m;
+  entry.pending += 1;
+  try {
+    return await entry.mutex.runExclusive(fn);
+  } finally {
+    entry.pending -= 1;
+    if (entry.pending === 0 && mutexes.get(key) === entry) {
+      mutexes.delete(key);
+    }
+  }
 }
 
 function requireSheetId(req, res) {
@@ -179,7 +190,7 @@ app.post('/api/employees', async (req, res) => {
         .status(400)
         .json({ error: 'invalid_body', issues: parsed.error.issues });
     }
-    const created = await mutexFor(`${sheetId}:_Config`).runExclusive(() =>
+    const created = await withMutex(`${sheetId}:_Config`, () =>
       createEmployee(sheetId, parsed.data, req.accessToken),
     );
     res.status(201).json(created);
@@ -203,13 +214,10 @@ app.patch('/api/employees/:tabName', async (req, res) => {
         .json({ error: 'invalid_body', issues: parsed.error.issues });
     }
     const patch = parsed.data;
-    const updated = await mutexFor(`${sheetId}:_Config`).runExclusive(async () => {
+    const updated = await withMutex(`${sheetId}:_Config`, async () => {
       if (patch.tabName && patch.tabName !== tabName) {
-        // rename path — if displayName not supplied in this patch, keep existing
-        const currentList = await listEmployees(sheetId, req.accessToken);
-        const curr = currentList.find((e) => e.tabName === tabName);
-        const keepDisplay = patch.displayName ?? (curr ? curr.displayName : '');
-        return renameEmployee(sheetId, tabName, patch.tabName, keepDisplay, req.accessToken);
+        // rename path — if displayName not supplied in this patch, renameEmployee preserves existing
+        return renameEmployee(sheetId, tabName, patch.tabName, patch.displayName, req.accessToken);
       }
       // fall back to regular update (displayName is also accepted here for non-rename edits)
       return updateEmployee(sheetId, tabName, patch, req.accessToken);
@@ -234,7 +242,7 @@ app.put('/api/employees/order', async (req, res) => {
         .status(400)
         .json({ error: 'invalid_body', issues: parsed.error.issues });
     }
-    const result = await mutexFor(`${sheetId}:_Config`).runExclusive(() =>
+    const result = await withMutex(`${sheetId}:_Config`, () =>
       reorderEmployees(sheetId, parsed.data.orderedTabNames, req.accessToken),
     );
     res.json({ ok: true, ...result });
@@ -289,7 +297,7 @@ app.post('/api/hours/:tabName', async (req, res) => {
         .status(400)
         .json({ error: 'invalid_body', issues: parsed.error.issues });
     }
-    const result = await mutexFor(`${sheetId}:${tabName}`).runExclusive(() =>
+    const result = await withMutex(`${sheetId}:${tabName}`, () =>
       upsertSlots(sheetId, tabName, parsed.data, req.accessToken),
     );
     res.json({ ok: true, ...result });
@@ -313,7 +321,7 @@ app.delete('/api/hours/:tabName', async (req, res) => {
         .status(400)
         .json({ error: 'invalid_body', issues: parsed.error.issues });
     }
-    const result = await mutexFor(`${sheetId}:${tabName}`).runExclusive(() =>
+    const result = await withMutex(`${sheetId}:${tabName}`, () =>
       deleteSlots(sheetId, tabName, parsed.data, req.accessToken),
     );
     res.json({ ok: true, ...result });
@@ -338,6 +346,12 @@ function sendError(res, err) {
   });
 }
 
-app.listen(PORT, '127.0.0.1', () => {
-  console.log(`[sidecar] listening on 127.0.0.1:${PORT} — OAuth bearer auth`);
-});
+export { app };
+
+const isMain =
+  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  app.listen(PORT, '127.0.0.1', () => {
+    console.log(`[sidecar] listening on 127.0.0.1:${PORT} — OAuth bearer auth`);
+  });
+}
