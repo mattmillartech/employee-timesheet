@@ -129,7 +129,7 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
 
   const refreshEmployees = useCallback(async (): Promise<void> => {
     if (!sheetId) return;
-    const list = await run((t) => getEmployees(sheetId, t));
+    const list = await run((t) => getEmployees(sheetId, t, { bypassCache: true }));
     setEmployees(list);
   }, [run, sheetId]);
 

@@ -4,6 +4,10 @@
 // locking + zod-validated upsert-by-key semantics on top of the raw Sheets
 // REST API. It's safe to run anywhere by anyone.
 
+import { resilientFetch, SheetsError } from './resilientFetch.js';
+
+export { SheetsError };
+
 const SHEETS_API_BASE = 'https://sheets.googleapis.com/v4/spreadsheets';
 const CONFIG_TAB = '_Config';
 const DAY_ABBREV = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -12,6 +16,9 @@ const DAY_ABBREV = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 // 30s TTL. Busted on mutations.
 const readCache = new Map();
 const CACHE_TTL_MS = 30000;
+export function clearReadCache() {
+  readCache.clear();
+}
 function cacheKey(...parts) {
   return parts.map(p => String(p || '')).join('::');
 }
@@ -30,38 +37,8 @@ function bustCache(keyPrefix) {
   }
 }
 
-export class SheetsError extends Error {
-  constructor(status, message, upstream) {
-    super(message);
-    this.name = 'SheetsError';
-    this.status = status;
-    this.upstream = upstream;
-  }
-}
-
 async function sheetsFetch(url, token, init) {
-  const res = await fetch(url, {
-    ...init,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-      ...(init?.headers ?? {}),
-    },
-  });
-  const text = await res.text();
-  let body = null;
-  if (text) {
-    try {
-      body = JSON.parse(text);
-    } catch {
-      body = text;
-    }
-  }
-  if (!res.ok) {
-    const message = body?.error?.message ?? `Sheets API ${res.status}`;
-    throw new SheetsError(res.status, message, body);
-  }
-  return body;
+  return resilientFetch(url, token, init, { serviceName: 'Google Sheets' });
 }
 
 function encodeRange(tab, range) {
@@ -171,10 +148,12 @@ export async function listEmployees(sheetId, token) {
   return list;
 }
 
-export async function readSlots(sheetId, tabName, token) {
+export async function readSlots(sheetId, tabName, token, options = {}) {
   const key = cacheKey('slots', sheetId, tabName);
-  const cached = getCached(key);
-  if (cached) return cached;
+  if (!options?.bypassCache) {
+    const cached = getCached(key);
+    if (cached) return cached;
+  }
   if (!(await tabExists(sheetId, tabName, token))) {
     throw new SheetsError(404, `Employee tab not found: ${tabName}`);
   }
@@ -225,10 +204,7 @@ export async function listWeekStarts(sheetId, tabName, token) {
 
 /** Upsert slots by (date, slotType, start). Caller must hold a per-(sheet,tab) mutex. */
 export async function upsertSlots(sheetId, tabName, slots, token) {
-  if (!(await tabExists(sheetId, tabName, token))) {
-    throw new SheetsError(404, `Employee tab not found: ${tabName}`);
-  }
-  const existing = await readSlots(sheetId, tabName, token);
+  const existing = await readSlots(sheetId, tabName, token, { bypassCache: true });
   const byKey = new Map();
   for (const s of existing) byKey.set(`${s.date}|${s.slotType}|${s.start}`, s);
 
@@ -303,10 +279,7 @@ export async function upsertSlots(sheetId, tabName, slots, token) {
  * any current row (already gone, never existed, or typo).
  */
 export async function deleteSlots(sheetId, tabName, keys, token) {
-  if (!(await tabExists(sheetId, tabName, token))) {
-    throw new SheetsError(404, `Employee tab not found: ${tabName}`);
-  }
-  const existing = await readSlots(sheetId, tabName, token);
+  const existing = await readSlots(sheetId, tabName, token, { bypassCache: true });
   const byKey = new Map();
   for (const s of existing) {
     byKey.set(`${s.date}|${s.slotType}|${s.start}`, s);
@@ -534,6 +507,7 @@ export async function reorderEmployees(sheetId, orderedTabNames, token) {
     method: 'POST',
     body: JSON.stringify({ valueInputOption: 'USER_ENTERED', data }),
   });
+  bustCache(cacheKey('employees', sheetId));
   return { applied };
 }
 

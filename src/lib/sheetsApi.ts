@@ -17,23 +17,23 @@ import {
 import type { AppSettings, DisplayMode, Employee, GoogleUserInfo, RawRow, Slot, SlotType } from '@/types';
 import { dayAbbrev, parseISODate, toISODate } from './dateUtils';
 import { calculateHours, isValidHHMM, normalizeStoredTime } from './timeUtils';
+import { resilientFetch, SheetsApiError } from './resilientFetch';
 
-export class SheetsApiError extends Error {
-  public readonly status: number;
-  public readonly upstream: unknown;
-  public constructor(status: number, message: string, upstream?: unknown) {
-    super(message);
-    this.name = 'SheetsApiError';
-    this.status = status;
-    this.upstream = upstream;
-  }
-}
+export { SheetsApiError };
+
+export type ReadOptions = {
+  bypassCache?: boolean;
+};
 
 // Simple in-memory read cache to reduce Sheets API read quota pressure.
 // 30s TTL is aggressive enough for UI while protecting against rapid re-renders
 // and concurrent component mounts. Writes/mutations explicitly bust relevant keys.
 const READ_CACHE_TTL_MS = 30_000;
 const readCache = new Map<string, { data: unknown; expiresAt: number }>();
+
+export function clearReadCache(): void {
+  readCache.clear();
+}
 
 function cacheKey(...parts: (string | number | undefined)[]): string {
   return parts.map((p) => String(p ?? '')).join('::');
@@ -65,49 +65,28 @@ function bustCacheForTab(sheetId: string, tabName: string): void {
 }
 
 /**
- * Lightweight fetch wrapper used by every Sheets call.
- * The 401-retry behavior is layered in AuthContext via `useSheetData` — this
- * function is the one-shot "do the call, throw on failure" primitive.
+ * Resilient fetch wrapper used by every Sheets call.
+ * Applies AbortController timeouts, bounded 429/5xx backoff on idempotent
+ * reads, and plain-language error normalization while preserving numeric
+ * `status` so `useSheetRunner` can refresh expired tokens on 401.
  */
 async function sheetsFetch<T>(
   url: string,
   token: string,
   init?: RequestInit,
 ): Promise<T> {
-  const response = await fetch(url, {
-    // `cache: 'no-store'` forces the browser to bypass any HTTP cache.
-    // The Sheets API serves `cache-control: private, max-age=0`, but with
-    // a stable Bearer token + URL the browser can still serve a stale
-    // body via the disk cache between mutations and the next read,
-    // which makes a freshly-deleted row appear to "come back".
-    cache: 'no-store',
-    ...init,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-      ...(init?.headers ?? {}),
+  return resilientFetch<T>(
+    url,
+    token,
+    {
+      ...init,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(init?.headers ?? {}),
+      },
     },
-  });
-  const bodyText = await response.text();
-  let parsed: unknown = null;
-  if (bodyText) {
-    try {
-      parsed = JSON.parse(bodyText);
-    } catch {
-      parsed = bodyText;
-    }
-  }
-  if (!response.ok) {
-    const message = extractGoogleErrorMessage(parsed) ?? `Sheets API ${response.status}`;
-    throw new SheetsApiError(response.status, message, parsed);
-  }
-  return parsed as T;
-}
-
-function extractGoogleErrorMessage(body: unknown): string | null {
-  if (typeof body !== 'object' || body === null) return null;
-  const err = (body as { error?: { message?: string } }).error;
-  return err?.message ?? null;
+    { serviceName: 'Google Sheets' },
+  );
 }
 
 function encodeRange(tab: string, range: string): string {
@@ -119,13 +98,9 @@ function encodeRange(tab: string, range: string): string {
 // ============================================================
 
 export async function fetchUserInfo(token: string): Promise<GoogleUserInfo> {
-  const response = await fetch(USERINFO_ENDPOINT, {
-    headers: { Authorization: `Bearer ${token}` },
+  return resilientFetch<GoogleUserInfo>(USERINFO_ENDPOINT, token, undefined, {
+    serviceName: 'Google',
   });
-  if (!response.ok) {
-    throw new SheetsApiError(response.status, 'Failed to fetch user info');
-  }
-  return (await response.json()) as GoogleUserInfo;
 }
 
 /**
@@ -263,6 +238,7 @@ export async function deleteRow(
       ],
     }),
   });
+  bustCacheForTab(sheetId, tabName);
 }
 
 export type BatchUpdateEntry = {
@@ -288,7 +264,9 @@ export async function batchUpdateValues(
   for (const e of entries) {
     const parts = e.range.split('!');
     const tab = (parts[0] || '').replace(/'/g, '');
-    if (tab && tab !== CONFIG_TAB_NAME && tab !== SETTINGS_TAB_NAME) {
+    if (tab === CONFIG_TAB_NAME) {
+      readCache.delete(cacheKey('employees', sheetId));
+    } else if (tab && tab !== SETTINGS_TAB_NAME) {
       bustCacheForTab(sheetId, tab);
     }
   }
@@ -325,13 +303,22 @@ function extractTabFromRange(rangeStr: string): string {
 // Config tab (employee registry)
 // ============================================================
 
-export async function getEmployees(sheetId: string, token: string): Promise<Employee[]> {
+export async function getEmployees(
+  sheetId: string,
+  token: string,
+  options?: ReadOptions,
+): Promise<Employee[]> {
   const key = cacheKey('employees', sheetId);
-  const cached = getFromCache<Employee[]>(key);
-  if (cached) return cached;
+  if (!options?.bypassCache) {
+    const cached = getFromCache<Employee[]>(key);
+    if (cached) return cached;
+  }
 
   const values = await readTab(sheetId, CONFIG_TAB_NAME, token, CONFIG_RANGE);
-  if (values.length <= 1) return [];
+  if (values.length <= 1) {
+    setInCache(key, []);
+    return [];
+  }
   const rows = values.slice(1);
   const list = rows
     .map((row, i) => rowToEmployee(row, i + 2))
@@ -609,6 +596,7 @@ export async function updateConfigOrder(
     });
   }
   await batchUpdateValues(sheetId, entries, token);
+  bustCacheForSheet(sheetId);
 }
 
 // ============================================================
@@ -619,13 +607,19 @@ export async function readEmployeeSlots(
   sheetId: string,
   tabName: string,
   token: string,
+  options?: ReadOptions,
 ): Promise<Slot[]> {
   const key = cacheKey('slots', sheetId, tabName);
-  const cached = getFromCache<Slot[]>(key);
-  if (cached) return cached;
+  if (!options?.bypassCache) {
+    const cached = getFromCache<Slot[]>(key);
+    if (cached) return cached;
+  }
 
   const values = await readTab(sheetId, tabName, token, EMPLOYEE_RANGE);
-  if (values.length <= 1) return [];
+  if (values.length <= 1) {
+    setInCache(key, []);
+    return [];
+  }
   const slots: Slot[] = [];
   for (let i = 1; i < values.length; i++) {
     const row = values[i];
@@ -643,44 +637,31 @@ export async function readEmployeeSlots(
  * This is critical to stay under Sheets "Read requests per minute per user" quota
  * when there are several active employees (the old Promise.all of individual reads
  * would issue N separate read requests).
+ *
+ * Errors propagate directly so callers (e.g. `useSheetRunner` for 401 refresh
+ * and `DashboardPage` error states) handle failures instead of rendering 0.00h.
  */
 export async function readEmployeeSlotsBatch(
   sheetId: string,
   tabNames: readonly string[],
   token: string,
+  options?: ReadOptions,
 ): Promise<Map<string, Slot[]>> {
   if (tabNames.length === 0) return new Map();
 
-  // Check per-tab cache first; if all hit we can return without API call.
+  // Check per-tab cache first unless bypassing cache; if all hit, skip the API call.
   const result = new Map<string, Slot[]>();
   const missing: string[] = [];
   for (const tab of tabNames) {
     const ck = cacheKey('slots', sheetId, tab);
-    const hit = getFromCache<Slot[]>(ck);
+    const hit = options?.bypassCache ? undefined : getFromCache<Slot[]>(ck);
     if (hit) result.set(tab, hit);
     else missing.push(tab);
   }
   if (missing.length === 0) return result;
 
   const rangeSpecs = missing.map((tab) => `${tab}!${EMPLOYEE_RANGE}`);
-  let batchResults: Array<{ range: string; values: RawRow[] }>;
-  try {
-    batchResults = await batchGetValues(sheetId, rangeSpecs, token);
-  } catch (err) {
-    // If batch fails (e.g. one bad tab), fall back to individual calls so at least
-    // some data loads and the UI is usable. This still burns quota but prevents total failure.
-    // In practice the callers should only pass valid tabs from getEmployees().
-    for (const tab of missing) {
-      try {
-        const slots = await readEmployeeSlots(sheetId, tab, token);
-        result.set(tab, slots);
-        setInCache(cacheKey('slots', sheetId, tab), slots);
-      } catch {
-        result.set(tab, []);
-      }
-    }
-    return result;
-  }
+  const batchResults = await batchGetValues(sheetId, rangeSpecs, token);
 
   for (const { range, values } of batchResults) {
     const tab = extractTabFromRange(range);
