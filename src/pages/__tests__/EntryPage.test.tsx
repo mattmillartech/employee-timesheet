@@ -186,7 +186,7 @@ describe('EntryPage slot sync and performance', () => {
     fireEvent.change(startInput, { target: { value: '0700' } });
     fireEvent.focus(endInput);
     fireEvent.change(endInput, { target: { value: '1500' } });
-    expect(mockAppendRows).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(mockAppendRows).toHaveBeenCalledTimes(1));
 
     // Immediately edit end time while appendRows is still in flight
     fireEvent.change(endInput, { target: { value: '1600' } });
@@ -388,7 +388,7 @@ describe('EntryPage slot sync and performance', () => {
     fireEvent.change(start0, { target: { value: '0700' } });
     fireEvent.focus(end0);
     fireEvent.change(end0, { target: { value: '1500' } });
-    expect(mockAppendRows).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(mockAppendRows).toHaveBeenCalledTimes(1));
 
     // Switch employee from Alice to Bob while Alice's append is still in flight
     const employeeSelect = screen.getByRole('combobox');
@@ -408,6 +408,67 @@ describe('EntryPage slot sync and performance', () => {
     expect(screen.getAllByText('4.00h').length).toBeGreaterThan(0);
     expect(screen.getAllByLabelText('Work start time')).toHaveLength(1);
     expect((screen.getByLabelText('Work start time') as HTMLInputElement).value).toBe('10:00');
+  });
+
+  it('sends an edit made during a delete to the row number the row has afterwards', async () => {
+    const row = (rowIndex: number, start: string, end: string): Slot => ({
+      slotId: `r${rowIndex}`, rowIndex, date: '2026-12-20', day: 'Sun', slotType: 'work', start, end, hours: 2, notes: '',
+    });
+    mockReadEmployeeSlots.mockResolvedValue([row(2, '07:00', '09:00'), row(3, '10:00', '12:00')]);
+    const deletion = deferred<void>();
+    mockDeleteRow.mockReturnValueOnce(deletion.promise);
+    mockUpdateRow.mockResolvedValue(undefined);
+
+    renderEntryPage('/entry?date=2026-12-20');
+    await waitFor(() => expect(screen.getAllByLabelText('Work end time')).toHaveLength(2));
+
+    fireEvent.click(screen.getAllByRole('button', { name: /delete|remove/i })[0]!);
+    await waitFor(() => expect(mockDeleteRow).toHaveBeenCalledTimes(1));
+    const secondEnd = screen.getAllByLabelText('Work end time')[1]!;
+    fireEvent.focus(secondEnd);
+    fireEvent.change(secondEnd, { target: { value: '1300' } });
+    fireEvent.blur(secondEnd);
+    expect(mockUpdateRow).not.toHaveBeenCalled();
+
+    await act(async () => {
+      deletion.resolve();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(mockUpdateRow).toHaveBeenCalled());
+    const last = mockUpdateRow.mock.calls.at(-1)!;
+    expect(last[2]).toBe(2);
+    expect(last[5]).toBe('A2:G2');
+    expect(last[3]).toContain("'13:00");
+  });
+
+  it('still saves an entry that waits in the queue when the user switches employee', async () => {
+    mockReadEmployeeSlots.mockResolvedValue([]);
+    const first = deferred<number | null>();
+    mockAppendRows.mockReturnValueOnce(first.promise).mockResolvedValue(3);
+
+    renderEntryPage('/entry?date=2026-12-20');
+    const type = async (): Promise<void> => {
+      const start = await screen.findByLabelText('Work start time');
+      const end = screen.getByLabelText('Work end time');
+      fireEvent.focus(start);
+      fireEvent.change(start, { target: { value: '0700' } });
+      fireEvent.focus(end);
+      fireEvent.change(end, { target: { value: '1500' } });
+      fireEvent.keyDown(end, { key: 'Enter' });
+    };
+    await type();
+    await waitFor(() => expect(screen.getByText(/Monday, December 21, 2026/)).toBeTruthy());
+    await type();
+    expect(mockAppendRows).toHaveBeenCalledTimes(1);
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'bob' } });
+
+    await act(async () => {
+      first.resolve(2);
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(mockAppendRows).toHaveBeenCalledTimes(2));
+    expect(mockAppendRows.mock.calls.map((c) => c[1])).toEqual(['alice', 'alice']);
+    expect(mockAppendRows.mock.calls[1]![2][0]).toContain('2026-12-21');
   });
 
   it('does not re-register window keydown listener on pending save updates', async () => {

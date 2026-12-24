@@ -1,0 +1,209 @@
+export class SheetsError extends Error {
+  constructor(status, message, upstream) {
+    super(message);
+    this.name = 'SheetsError';
+    this.status = status;
+    this.upstream = upstream;
+  }
+}
+
+export const DEFAULT_TIMEOUT_MS = 15_000;
+export const DEFAULT_MAX_RETRIES = 3;
+export const DEFAULT_BASE_DELAY_MS = 500;
+export const DEFAULT_MAX_DELAY_MS = 8_000;
+export const DEFAULT_MAX_TOTAL_RETRY_MS = 15_000;
+
+function defaultSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryableStatus(status) {
+  return status === 429 || (status >= 500 && status <= 599);
+}
+
+function isAbortError(err) {
+  return Boolean(err && typeof err === 'object' && err.name === 'AbortError');
+}
+
+export function parseRetryAfterMs(headerValue, nowMs = Date.now()) {
+  if (!headerValue) return null;
+  const trimmed = String(headerValue).trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number.parseInt(trimmed, 10);
+    return Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : null;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.max(0, dateMs - nowMs);
+  }
+  return null;
+}
+
+export function formatFriendlyErrorMessage(status, serviceName = 'Google Sheets', kind = 'http') {
+  if (kind === 'timeout') {
+    return `The request to ${serviceName} timed out. Check your connection and try again.`;
+  }
+  if (kind === 'network') {
+    return `Unable to reach ${serviceName}. Check your internet connection and try again.`;
+  }
+  if (status === 401) {
+    return 'Your Google session has expired. Please sign in again.';
+  }
+  if (status === 403) {
+    return `You don't have permission to access ${serviceName}. Check your sharing settings and try again.`;
+  }
+  if (status === 404) {
+    return `The requested ${serviceName} resource could not be found.`;
+  }
+  if (status === 429) {
+    return `${serviceName} is temporarily rate-limiting requests. Please wait a moment and try again.`;
+  }
+  if (status >= 500 && status <= 599) {
+    return `${serviceName} is temporarily unavailable. Please try again in a moment.`;
+  }
+  return `The request to ${serviceName} could not be completed (HTTP ${status}).`;
+}
+
+function computeBackoffDelayMs(attempt, retryAfterMs, baseDelayMs, maxDelayMs, random) {
+  if (retryAfterMs !== null) {
+    return Math.min(maxDelayMs, Math.max(0, retryAfterMs));
+  }
+  const exp = Math.min(maxDelayMs, baseDelayMs * 2 ** attempt);
+  const jittered = exp * (0.5 + random() * 0.5);
+  return Math.min(maxDelayMs, Math.round(jittered));
+}
+
+function createAttemptSignal(timeoutMs, externalSignal) {
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = () => {
+    controller.abort(externalSignal?.reason);
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    },
+  };
+}
+
+/**
+ * Shared resilient fetch wrapper for sidecar Google Sheets REST calls.
+ * Mirrors the web client's timeout, Retry-After backoff, idempotent-only retry
+ * policy, and plain-language error normalization.
+ */
+export async function resilientFetch(url, token, init = undefined, options = {}) {
+  const serviceName = options.serviceName ?? 'Google Sheets';
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
+  const baseDelayMs = options.baseDelayMs ?? DEFAULT_BASE_DELAY_MS;
+  const maxDelayMs = options.maxDelayMs ?? DEFAULT_MAX_DELAY_MS;
+  const maxTotalRetryMs = options.maxTotalRetryMs ?? DEFAULT_MAX_TOTAL_RETRY_MS;
+  const sleep = options.sleep ?? defaultSleep;
+  const random = options.random ?? Math.random;
+
+  const method = String(init?.method ?? 'GET').toUpperCase();
+  const canRetry = options.retryable ?? (method === 'GET' || method === 'HEAD');
+
+  let elapsedRetryMs = 0;
+
+  for (let attempt = 0; ; attempt += 1) {
+    const attemptSignal = createAttemptSignal(timeoutMs, init?.signal);
+    try {
+      const res = await fetch(url, {
+        ...init,
+        signal: attemptSignal.signal,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          ...(init?.headers ?? {}),
+        },
+      });
+
+      const text = await res.text();
+      let body = null;
+      if (text) {
+        try {
+          body = JSON.parse(text);
+        } catch {
+          body = text;
+        }
+      }
+
+      if (res.ok) {
+        return body;
+      }
+
+      const status = res.status;
+      if (canRetry && isRetryableStatus(status) && attempt < maxRetries) {
+        const retryAfterMs = parseRetryAfterMs(res.headers?.get?.('retry-after') ?? null);
+        const delayMs = computeBackoffDelayMs(attempt, retryAfterMs, baseDelayMs, maxDelayMs, random);
+        const remainingBudget = maxTotalRetryMs - elapsedRetryMs;
+        if (remainingBudget > 0 && delayMs <= remainingBudget) {
+          elapsedRetryMs += delayMs;
+          attemptSignal.cleanup();
+          await sleep(delayMs);
+          continue;
+        }
+      }
+
+      throw new SheetsError(
+        status,
+        formatFriendlyErrorMessage(status, serviceName, 'http'),
+        body,
+      );
+    } catch (err) {
+      if (err instanceof SheetsError) {
+        throw err;
+      }
+
+      const timedOut = attemptSignal.didTimeout();
+      if (!timedOut && init?.signal?.aborted) {
+        throw err;
+      }
+
+      const isTimeout = timedOut || isAbortError(err);
+      const kind = isTimeout ? 'timeout' : 'network';
+      const status = isTimeout ? 504 : 503;
+
+      if (canRetry && attempt < maxRetries) {
+        const delayMs = computeBackoffDelayMs(attempt, null, baseDelayMs, maxDelayMs, random);
+        const remainingBudget = maxTotalRetryMs - elapsedRetryMs;
+        if (remainingBudget > 0 && delayMs <= remainingBudget) {
+          elapsedRetryMs += delayMs;
+          attemptSignal.cleanup();
+          await sleep(delayMs);
+          continue;
+        }
+      }
+
+      throw new SheetsError(
+        status,
+        formatFriendlyErrorMessage(status, serviceName, kind),
+        err,
+      );
+    } finally {
+      attemptSignal.cleanup();
+    }
+  }
+}

@@ -25,6 +25,7 @@ export function DashboardPage(): JSX.Element {
   const [range, setRange] = useState<RangeKind>('week');
   const [anchor, setAnchor] = useState<Date>(() => nowInTimezone(settings.timezone));
   const [slotsByEmployee, setSlotsByEmployee] = useState<Map<string, Slot[]>>(new Map());
+  const [hasLoaded, setHasLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
@@ -37,28 +38,39 @@ export function DashboardPage(): JSX.Element {
     [activeEmployees, scope],
   );
 
-  const loadSlots = useCallback(async (): Promise<void> => {
-    if (!sheetId) return;
-    if (employeesToLoad.length === 0) {
-      setSlotsByEmployee(new Map());
-      return;
-    }
-    setLoading(true);
-    setLoadError(null);
-    try {
-      // Use batch read for all requested employees in ONE Sheets read request.
-      // This is the key change to avoid "Read requests per minute per user" quota exhaustion
-      // when there are multiple active employees (the previous per-employee map would issue N requests).
-      const map = await run((t) =>
-        readEmployeeSlotsBatch(sheetId, employeesToLoad.map((e) => e.tabName), t),
-      );
-      setSlotsByEmployee(map);
-    } catch (err) {
-      setLoadError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [employeesToLoad, run, sheetId]);
+  const loadSlots = useCallback(
+    async (options?: { bypassCache?: boolean }): Promise<void> => {
+      if (!sheetId) return;
+      if (employeesToLoad.length === 0) {
+        setSlotsByEmployee(new Map());
+        setLoadError(null);
+        setHasLoaded(true);
+        return;
+      }
+      setLoading(true);
+      setLoadError(null);
+      try {
+        // Use batch read for all requested employees in ONE Sheets read request.
+        // This is the key change to avoid "Read requests per minute per user" quota exhaustion
+        // when there are multiple active employees (the previous per-employee map would issue N requests).
+        const map = await run((t) =>
+          readEmployeeSlotsBatch(
+            sheetId,
+            employeesToLoad.map((e) => e.tabName),
+            t,
+            { bypassCache: options?.bypassCache },
+          ),
+        );
+        setSlotsByEmployee(map);
+        setHasLoaded(true);
+      } catch (err) {
+        setLoadError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [employeesToLoad, run, sheetId],
+  );
 
   useEffect(() => {
     void loadSlots();
@@ -126,7 +138,10 @@ export function DashboardPage(): JSX.Element {
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <DashboardExport view={view} />
+          <DashboardExport
+            view={view}
+            disabled={loading || Boolean(loadError) || !hasLoaded}
+          />
           <button
             type="button"
             onClick={() => void handleSyncToSheet()}
@@ -139,7 +154,7 @@ export function DashboardPage(): JSX.Element {
           </button>
           <button
             type="button"
-            onClick={() => void loadSlots()}
+            onClick={() => void loadSlots({ bypassCache: true })}
             disabled={loading}
             aria-label="Refresh"
             className="p-1.5 rounded-md border border-border bg-surface hover:bg-surface-2 disabled:opacity-60 no-print"
@@ -160,13 +175,6 @@ export function DashboardPage(): JSX.Element {
         onShiftAnchor={handleShiftAnchor}
       />
 
-      {loadError ? (
-        <div className="rounded-md border border-danger/40 bg-danger/10 p-3 text-sm">
-          <p className="font-medium text-danger">Load failed</p>
-          <p className="mt-1 text-fg/80">{loadError}</p>
-        </div>
-      ) : null}
-
       {activeEmployees.length === 0 ? (
         <div className="rounded-md border border-border bg-surface p-4 text-sm">
           <p>
@@ -176,6 +184,32 @@ export function DashboardPage(): JSX.Element {
             </a>
             .
           </p>
+        </div>
+      ) : loadError ? (
+        <div
+          role="alert"
+          className="rounded-md border border-danger/40 bg-danger/10 p-4 text-sm space-y-3"
+        >
+          <div>
+            <p className="font-medium text-danger">Couldn't load timesheet hours</p>
+            <p className="mt-1 text-fg/80">{loadError}</p>
+            <p className="mt-1 text-xs text-muted">
+              Totals are hidden and export is disabled until fresh data loads from Google Sheets.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadSlots({ bypassCache: true })}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 rounded-md border border-danger/40 bg-surface px-3 py-1.5 text-sm font-medium hover:bg-surface-2 disabled:opacity-60"
+          >
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} aria-hidden />
+            <span>{loading ? 'Retrying…' : 'Retry'}</span>
+          </button>
+        </div>
+      ) : !hasLoaded && loading ? (
+        <div className="rounded-md border border-border bg-surface p-6 text-sm text-muted">
+          Loading timesheet hours…
         </div>
       ) : view.kind === 'week' ? (
         <WeekViewTable

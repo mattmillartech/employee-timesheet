@@ -654,7 +654,7 @@ describe('Solution 3: In-flight read coalescing, error recovery, invalidation, a
       attempt += 1;
       if (attempt === 1) {
         await gate.promise;
-        return jsonResponse({ error: { message: 'Quota exceeded' } }, 429);
+        return jsonResponse({ error: { message: 'No access' } }, 403);
       }
       return jsonResponse({
         values: [
@@ -672,7 +672,7 @@ describe('Solution 3: In-flight read coalescing, error recovery, invalidation, a
     assert.equal(s1.status, 'rejected');
     assert.equal(s2.status, 'rejected');
     assert.equal(s1.reason, s2.reason);
-    assert.equal(s1.reason.status, 429);
+    assert.equal(s1.reason.status, 403);
     assert.equal(_internal.inFlightReads.size, 0);
     assert.equal(_internal.readCache.size, 0);
 
