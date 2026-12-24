@@ -34,6 +34,10 @@ export class SheetsApiError extends Error {
 // and concurrent component mounts. Writes/mutations explicitly bust relevant keys.
 const READ_CACHE_TTL_MS = 30_000;
 const readCache = new Map<string, { data: unknown; expiresAt: number }>();
+// Maps spreadsheetId -> (tabTitle -> numeric sheetId) to avoid repeated
+// spreadsheet metadata GETs on every deleteRow call. Invalidated whenever tabs
+// are added, renamed, or deleted.
+const sheetIdCache = new Map<string, Map<string, number>>();
 
 function cacheKey(...parts: (string | number | undefined)[]): string {
   return parts.map((p) => String(p ?? '')).join('::');
@@ -52,10 +56,35 @@ function setInCache(key: string, data: unknown): void {
   readCache.set(key, { data, expiresAt: Date.now() + READ_CACHE_TTL_MS });
 }
 
+function populateSheetIdCache(
+  spreadsheetId: string,
+  props: SpreadsheetProperties,
+): Map<string, number> {
+  const map = new Map<string, number>();
+  for (const s of props.sheets ?? []) {
+    const title = s.properties?.title;
+    const id = s.properties?.sheetId;
+    if (title !== undefined && id !== undefined) {
+      map.set(title, id);
+    }
+  }
+  sheetIdCache.set(spreadsheetId, map);
+  return map;
+}
+
+export function invalidateSheetIdCache(spreadsheetId?: string): void {
+  if (spreadsheetId === undefined) {
+    sheetIdCache.clear();
+    return;
+  }
+  sheetIdCache.delete(spreadsheetId);
+}
+
 function bustCacheForSheet(sheetId: string): void {
   for (const k of Array.from(readCache.keys())) {
     if (k.includes(sheetId)) readCache.delete(k);
   }
+  invalidateSheetIdCache(sheetId);
 }
 
 function bustCacheForTab(sheetId: string, tabName: string): void {
@@ -186,21 +215,43 @@ export async function readTab(
   return data.values ?? [];
 }
 
+/**
+ * Parse the 1-based starting row index from a Google Sheets A1 `updatedRange`
+ * string such as `'john-doe'!A15:G15`, `Sheet1!A2:G2`, or `A15`.
+ * Returns `null` when absent or unparseable.
+ */
+export function parseUpdatedRangeStartRow(updatedRange?: string): number | null {
+  if (!updatedRange) return null;
+  const bangIdx = updatedRange.lastIndexOf('!');
+  const cellRange = (bangIdx >= 0 ? updatedRange.slice(bangIdx + 1) : updatedRange).trim();
+  const match = /^\$?[A-Z]+\$?(\d+)(?::\$?[A-Z]+\$?\d+)?$/i.exec(cellRange);
+  if (!match?.[1]) return null;
+  const row = Number.parseInt(match[1], 10);
+  return Number.isInteger(row) && row >= 1 ? row : null;
+}
+
+type AppendValuesResponse = {
+  updates?: {
+    updatedRange?: string;
+  };
+};
+
 export async function appendRows(
   sheetId: string,
   tabName: string,
   rows: ReadonlyArray<ReadonlyArray<string | number>>,
   token: string,
   range?: string,
-): Promise<void> {
+): Promise<number | null> {
   const url =
     `${SHEETS_API_BASE}/${sheetId}/values/${encodeRange(tabName, range ?? EMPLOYEE_RANGE)}:append` +
     `?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`;
-  await sheetsFetch(url, token, {
+  const res = await sheetsFetch<AppendValuesResponse | null>(url, token, {
     method: 'POST',
     body: JSON.stringify({ values: rows }),
   });
   bustCacheForTab(sheetId, tabName);
+  return parseUpdatedRangeStartRow(res?.updates?.updatedRange);
 }
 
 export async function updateRow(
@@ -231,8 +282,8 @@ export async function updateRow(
  * but a stale read or a wrong-indexed clear was leaving the original row
  * intact). `deleteDimension` removes the row entirely, so even if the
  * caller's `rowIndex` were off by one we'd shift a different row instead
- * of leaving the bad row behind silently. Caller MUST reload after to
- * resync rowIndexes since subsequent rows just shifted up by one.
+ * of leaving the bad row behind silently. Subsequent rows shift up by one;
+ * callers can update local `rowIndex` values in place or reload.
  */
 export async function deleteRow(
   sheetId: string,
@@ -240,29 +291,32 @@ export async function deleteRow(
   rowIndex: number,
   token: string,
 ): Promise<void> {
-  const props = await listSheetProperties(sheetId, token);
-  const sheet = props.sheets?.find((s) => s.properties?.title === tabName);
-  const numericSheetId = sheet?.properties?.sheetId;
-  if (numericSheetId === undefined) {
-    throw new SheetsApiError(404, `Tab not found: ${tabName}`);
-  }
-  await sheetsFetch(`${SHEETS_API_BASE}/${sheetId}:batchUpdate`, token, {
-    method: 'POST',
-    body: JSON.stringify({
-      requests: [
-        {
-          deleteDimension: {
-            range: {
-              sheetId: numericSheetId,
-              dimension: 'ROWS',
-              startIndex: rowIndex - 1,
-              endIndex: rowIndex,
+  const numericSheetId = await getNumericSheetId(sheetId, tabName, token);
+  try {
+    await sheetsFetch(`${SHEETS_API_BASE}/${sheetId}:batchUpdate`, token, {
+      method: 'POST',
+      body: JSON.stringify({
+        requests: [
+          {
+            deleteDimension: {
+              range: {
+                sheetId: numericSheetId,
+                dimension: 'ROWS',
+                startIndex: rowIndex - 1,
+                endIndex: rowIndex,
+              },
             },
           },
-        },
-      ],
-    }),
-  });
+        ],
+      }),
+    });
+  } catch (err) {
+    if (err instanceof SheetsApiError && (err.status === 400 || err.status === 404)) {
+      invalidateSheetIdCache(sheetId);
+    }
+    throw err;
+  }
+  bustCacheForTab(sheetId, tabName);
 }
 
 export type BatchUpdateEntry = {
@@ -467,6 +521,7 @@ async function renameSheetTab(
       ],
     }),
   });
+  invalidateSheetIdCache(sheetId);
 }
 
 const TAB_NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -813,6 +868,7 @@ export async function ensureSettingsTab(
         ],
       }),
     });
+    invalidateSheetIdCache(sheetId);
     // Write header + default rows.
     await updateRow(sheetId, SETTINGS_TAB_NAME, 1, ['key', 'value'], token, 'A1:B1');
     await appendRows(
@@ -908,7 +964,25 @@ async function listSheetProperties(
   token: string,
 ): Promise<SpreadsheetProperties> {
   const url = `${SHEETS_API_BASE}/${sheetId}?fields=sheets(properties(sheetId,title,index))`;
-  return sheetsFetch<SpreadsheetProperties>(url, token);
+  const props = await sheetsFetch<SpreadsheetProperties>(url, token);
+  populateSheetIdCache(sheetId, props);
+  return props;
+}
+
+async function getNumericSheetId(
+  sheetId: string,
+  tabName: string,
+  token: string,
+): Promise<number> {
+  const cached = sheetIdCache.get(sheetId)?.get(tabName);
+  if (cached !== undefined) return cached;
+  const props = await listSheetProperties(sheetId, token);
+  const refreshed = sheetIdCache.get(sheetId)?.get(tabName) ??
+    props.sheets?.find((s) => s.properties?.title === tabName)?.properties?.sheetId;
+  if (refreshed === undefined) {
+    throw new SheetsApiError(404, `Tab not found: ${tabName}`);
+  }
+  return refreshed;
 }
 
 /**
@@ -1000,6 +1074,7 @@ export async function initOrRebuildDashboardTab(
       if (p?.title === DASHBOARD_TAB_NAME && p.sheetId !== undefined) dashboardSheetId = p.sheetId;
       if (p?.title === ALL_SLOTS_TAB_NAME && p.sheetId !== undefined) allSlotsSheetId = p.sheetId;
     }
+    invalidateSheetIdCache(sheetId);
   }
 
   // We need both IDs from here on out.
