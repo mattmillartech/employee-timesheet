@@ -1,0 +1,480 @@
+import React from 'react';
+import { MemoryRouter } from 'react-router-dom';
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Employee, Slot } from '@/types';
+
+const mockAppendRows = vi.fn();
+const mockUpdateRow = vi.fn();
+const mockDeleteRow = vi.fn();
+const mockReadEmployeeSlots = vi.fn();
+
+vi.mock('@/lib/sheetsApi', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/sheetsApi')>();
+  return {
+    ...actual,
+    appendRows: (...args: unknown[]) => mockAppendRows(...args),
+    updateRow: (...args: unknown[]) => mockUpdateRow(...args),
+    deleteRow: (...args: unknown[]) => mockDeleteRow(...args),
+    readEmployeeSlots: (...args: unknown[]) => mockReadEmployeeSlots(...args),
+  };
+});
+
+const EMPLOYEES: Employee[] = [
+  { tabName: 'alice', displayName: 'Alice', active: true, color: '#3b82f6', sortOrder: 1 },
+  { tabName: 'bob', displayName: 'Bob', active: true, color: '#10b981', sortOrder: 2 },
+];
+
+const mockRun = vi.fn(<T,>(fn: (token: string) => Promise<T>): Promise<T> => fn('test-token'));
+
+vi.mock('@/contexts/SheetContext', () => ({
+  useSheet: () => ({
+    sheetId: 'sheet-123',
+    activeEmployees: EMPLOYEES,
+    settings: { timezone: 'America/Los_Angeles', displayMode: '24h' as const },
+    status: 'ready' as const,
+  }),
+}));
+
+vi.mock('@/hooks/useSheetData', () => ({
+  useSheetRunner: () => mockRun,
+}));
+
+vi.mock('sonner', () => ({
+  toast: {
+    error: vi.fn(),
+    success: vi.fn(),
+  },
+}));
+
+import { EntryPage } from '../EntryPage';
+
+function deferred<T>(): {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (err: unknown) => void;
+} {
+  let resolve!: (value: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function renderEntryPage(initialEntry = '/entry?date=2026-12-20'): ReturnType<typeof render> {
+  return render(
+    <React.StrictMode>
+      <MemoryRouter initialEntries={[initialEntry]}>
+        <EntryPage />
+      </MemoryRouter>
+    </React.StrictMode>,
+  );
+}
+
+describe('EntryPage slot sync and performance', () => {
+  beforeEach(() => {
+    mockAppendRows.mockReset();
+    mockUpdateRow.mockReset();
+    mockDeleteRow.mockReset();
+    mockReadEmployeeSlots.mockReset();
+    mockRun.mockClear();
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it('rapid multi-day entry preserves all slots, keeps focus, sends 1 appendRows per slot under StrictMode, and performs 0 post-append reloads', async () => {
+    mockReadEmployeeSlots.mockResolvedValue([]);
+    const d1 = deferred<number | null>();
+    const d2 = deferred<number | null>();
+    const d3 = deferred<number | null>();
+    mockAppendRows
+      .mockReturnValueOnce(d1.promise)
+      .mockReturnValueOnce(d2.promise)
+      .mockReturnValueOnce(d3.promise);
+
+    renderEntryPage('/entry?date=2026-12-20');
+
+    // Wait for initial load & auto-placeholder on Sunday Dec 20
+    const start0 = await screen.findByLabelText('Work start time');
+    const end0 = screen.getByLabelText('Work end time');
+    const readsAfterInit = mockReadEmployeeSlots.mock.calls.length;
+
+    // Day 1 (Sun Dec 20): type 0700 -> 1500 + Enter
+    fireEvent.focus(start0);
+    fireEvent.change(start0, { target: { value: '0700' } });
+    fireEvent.focus(end0);
+    fireEvent.change(end0, { target: { value: '1500' } });
+    fireEvent.keyDown(end0, { key: 'Enter' });
+
+    // Day 2 (Mon Dec 21) should now be selected with a fresh empty Start input
+    await waitFor(() => {
+      expect(screen.getByText(/Monday, December 21, 2026/)).toBeTruthy();
+    });
+    const start1 = screen.getByLabelText('Work start time') as HTMLInputElement;
+    const end1 = screen.getByLabelText('Work end time') as HTMLInputElement;
+    expect(start1.value).toBe('');
+
+    // Type Day 2 while Day 1's append is still in flight
+    fireEvent.focus(start1);
+    fireEvent.change(start1, { target: { value: '0800' } });
+    fireEvent.focus(end1);
+    fireEvent.change(end1, { target: { value: '1600' } });
+    fireEvent.keyDown(end1, { key: 'Enter' });
+
+    // Day 3 (Tue Dec 22) should now be selected
+    await waitFor(() => {
+      expect(screen.getByText(/Tuesday, December 22, 2026/)).toBeTruthy();
+    });
+    const start2 = screen.getByLabelText('Work start time') as HTMLInputElement;
+    await waitFor(() => {
+      expect(document.activeElement).toBe(start2);
+    });
+
+    // Resolve Day 1 & Day 2 appends while user is focused on Day 3's Start input
+    await act(async () => {
+      d1.resolve(2);
+      d2.resolve(3);
+      await Promise.resolve();
+    });
+
+    // Focus must still be on the exact same Day 3 Start input element (never unmounted or stolen)
+    expect(document.activeElement).toBe(start2);
+
+    // Complete Day 3
+    fireEvent.change(start2, { target: { value: '0900' } });
+    const end2 = screen.getByLabelText('Work end time');
+    fireEvent.focus(end2);
+    fireEvent.change(end2, { target: { value: '1700' } });
+    fireEvent.keyDown(end2, { key: 'Enter' });
+
+    await act(async () => {
+      d3.resolve(4);
+      await Promise.resolve();
+    });
+
+    // Exactly 1 appendRows per slot (3 total, no StrictMode duplicates) and 0 post-append reads
+    expect(mockAppendRows).toHaveBeenCalledTimes(3);
+    expect(mockReadEmployeeSlots).toHaveBeenCalledTimes(readsAfterInit);
+    // Week total reflects all three 8h shifts = 24.00h
+    expect(screen.getByText('24.00h')).toBeTruthy();
+  });
+
+  it('serializes edits during an in-flight append: 1 appendRows followed by 1 updateRow with returned rowIndex', async () => {
+    mockReadEmployeeSlots.mockResolvedValue([]);
+    const appendDef = deferred<number | null>();
+    mockAppendRows.mockReturnValueOnce(appendDef.promise);
+    mockUpdateRow.mockResolvedValue(undefined);
+
+    renderEntryPage('/entry?date=2026-12-20');
+
+    const startInput = await screen.findByLabelText('Work start time');
+    const endInput = screen.getByLabelText('Work end time');
+
+    // First complete entry triggers appendRows
+    fireEvent.focus(startInput);
+    fireEvent.change(startInput, { target: { value: '0700' } });
+    fireEvent.focus(endInput);
+    fireEvent.change(endInput, { target: { value: '1500' } });
+    expect(mockAppendRows).toHaveBeenCalledTimes(1);
+
+    // Immediately edit end time while appendRows is still in flight
+    fireEvent.change(endInput, { target: { value: '1600' } });
+    fireEvent.blur(endInput);
+
+    // Must NOT issue a second appendRows while first is in flight
+    expect(mockAppendRows).toHaveBeenCalledTimes(1);
+    expect(mockUpdateRow).toHaveBeenCalledTimes(0);
+
+    // Resolve initial append with rowIndex 14
+    await act(async () => {
+      appendDef.resolve(14);
+      await Promise.resolve();
+    });
+
+    // Queued edit runs as a single updateRow against row 14
+    await waitFor(() => {
+      expect(mockUpdateRow).toHaveBeenCalledTimes(1);
+    });
+    expect(mockAppendRows).toHaveBeenCalledTimes(1);
+    expect(mockUpdateRow).toHaveBeenCalledWith(
+      'sheet-123',
+      'alice',
+      14,
+      expect.arrayContaining(['2026-12-20', "'07:00", "'16:00", 9]),
+      'test-token',
+      'A14:G14',
+    );
+    // The input element itself stayed mounted (same DOM node)
+    expect(screen.getByLabelText('Work end time')).toBe(endInput);
+  });
+
+  it('deletes a persisted slot in place, shifts higher rowIndex values down by 1 without reloading, and preserves unsaved drafts', async () => {
+    const existingSlots: Slot[] = [
+      {
+        slotId: '2026-12-20|work|07:00|2',
+        rowIndex: 2,
+        date: '2026-12-20',
+        day: 'Sun',
+        slotType: 'work',
+        start: '07:00',
+        end: '11:00',
+        hours: 4,
+        notes: '',
+      },
+      {
+        slotId: '2026-12-20|work|12:00|3',
+        rowIndex: 3,
+        date: '2026-12-20',
+        day: 'Sun',
+        slotType: 'work',
+        start: '12:00',
+        end: '16:00',
+        hours: 4,
+        notes: '',
+      },
+    ];
+    mockReadEmployeeSlots.mockResolvedValue(existingSlots);
+    const delDef = deferred<void>();
+    mockDeleteRow.mockReturnValueOnce(delDef.promise);
+    mockUpdateRow.mockResolvedValue(undefined);
+
+    renderEntryPage('/entry?date=2026-12-20');
+
+    await waitFor(() => {
+      expect(screen.getAllByLabelText('Work start time')).toHaveLength(2);
+    });
+    const readsAfterInit = mockReadEmployeeSlots.mock.calls.length;
+
+    // Add an unsaved local draft slot on the same day
+    fireEvent.click(screen.getByText('Add work slot'));
+    expect(screen.getAllByLabelText('Work start time')).toHaveLength(3);
+
+    // Delete the first persisted slot (rowIndex 2).
+    // Note: the unsaved draft has start='' which sorts first (index 0), so
+    // rowIndex 2 ('07:00') is at index 1 and rowIndex 3 ('12:00') is at index 2.
+    const deleteButtons = screen.getAllByLabelText('Delete work slot');
+    fireEvent.click(deleteButtons[1]!);
+
+    // Must NOT optimistically remove before deleteRow resolves
+    await waitFor(() => {
+      expect(mockDeleteRow).toHaveBeenCalledWith('sheet-123', 'alice', 2, 'test-token');
+    });
+    expect(screen.getAllByLabelText('Work start time')).toHaveLength(3);
+
+    await act(async () => {
+      delDef.resolve(undefined);
+      await Promise.resolve();
+    });
+
+    // Deleted row removed; remaining persisted slot AND unsaved draft both remain
+    await waitFor(() => {
+      expect(screen.getAllByLabelText('Work start time')).toHaveLength(2);
+    });
+    // Zero extra readEmployeeSlots calls!
+    expect(mockReadEmployeeSlots).toHaveBeenCalledTimes(readsAfterInit);
+
+    // Edit the remaining persisted slot (was rowIndex 3, now shifted to rowIndex 2).
+    // Note: unsaved draft has start='' which sorts before '12:00', so the persisted slot is index 1.
+    const endInputs = screen.getAllByLabelText('Work end time') as HTMLInputElement[];
+    const persistedEnd = endInputs.find((el) => el.value === '16:00');
+    expect(persistedEnd).toBeTruthy();
+    fireEvent.focus(persistedEnd!);
+    fireEvent.change(persistedEnd!, { target: { value: '17:00' } });
+    fireEvent.blur(persistedEnd!);
+
+    await waitFor(() => {
+      expect(mockUpdateRow).toHaveBeenCalledTimes(1);
+    });
+    expect(mockUpdateRow).toHaveBeenCalledWith(
+      'sheet-123',
+      'alice',
+      2,
+      expect.arrayContaining(['2026-12-20', "'12:00", "'17:00", 5]),
+      'test-token',
+      'A2:G2',
+    );
+  });
+
+  it('preserves unsaved local drafts on fallback reload when appendRows returns null', async () => {
+    mockReadEmployeeSlots.mockResolvedValueOnce([]).mockResolvedValueOnce([
+      {
+        slotId: '2026-12-20|work|07:00|2',
+        rowIndex: 2,
+        date: '2026-12-20',
+        day: 'Sun',
+        slotType: 'work',
+        start: '07:00',
+        end: '15:00',
+        hours: 8,
+        notes: '',
+      },
+    ]);
+    const appendDef = deferred<number | null>();
+    mockAppendRows.mockReturnValueOnce(appendDef.promise);
+
+    renderEntryPage('/entry?date=2026-12-20');
+
+    const start0 = await screen.findByLabelText('Work start time');
+    const end0 = screen.getByLabelText('Work end time');
+
+    fireEvent.focus(start0);
+    fireEvent.change(start0, { target: { value: '0700' } });
+    fireEvent.focus(end0);
+    fireEvent.change(end0, { target: { value: '1500' } });
+    fireEvent.keyDown(end0, { key: 'Enter' });
+
+    // Advance to Monday and start typing an unsaved draft
+    await waitFor(() => {
+      expect(screen.getByText(/Monday, December 21, 2026/)).toBeTruthy();
+    });
+    const monStart = screen.getByLabelText('Work start time') as HTMLInputElement;
+    fireEvent.focus(monStart);
+    fireEvent.change(monStart, { target: { value: '0800' } });
+
+    // Sunday's append returns null -> triggers fallback reload
+    await act(async () => {
+      appendDef.resolve(null);
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(mockReadEmployeeSlots).toHaveBeenCalledTimes(2);
+    });
+
+    // Monday's unsaved draft must still be intact!
+    expect((screen.getByLabelText('Work start time') as HTMLInputElement).value).toBe('08:00');
+  });
+
+  it('drops stale append reconciliation when switching employees mid-flight', async () => {
+    mockReadEmployeeSlots.mockImplementation(async (_sheetId: string, tab: string) => {
+      if (tab === 'bob') {
+        return [
+          {
+            slotId: '2026-12-20|work|10:00|2',
+            rowIndex: 2,
+            date: '2026-12-20',
+            day: 'Sun',
+            slotType: 'work',
+            start: '10:00',
+            end: '14:00',
+            hours: 4,
+            notes: '',
+          },
+        ];
+      }
+      return [];
+    });
+
+    const appendDef = deferred<number | null>();
+    mockAppendRows.mockReturnValueOnce(appendDef.promise);
+
+    renderEntryPage('/entry?date=2026-12-20');
+
+    const start0 = await screen.findByLabelText('Work start time');
+    const end0 = screen.getByLabelText('Work end time');
+
+    fireEvent.focus(start0);
+    fireEvent.change(start0, { target: { value: '0700' } });
+    fireEvent.focus(end0);
+    fireEvent.change(end0, { target: { value: '1500' } });
+    expect(mockAppendRows).toHaveBeenCalledTimes(1);
+
+    // Switch employee from Alice to Bob while Alice's append is still in flight
+    const employeeSelect = screen.getByRole('combobox');
+    fireEvent.change(employeeSelect, { target: { value: 'bob' } });
+
+    await waitFor(() => {
+      expect(screen.getAllByText('4.00h').length).toBeGreaterThan(0);
+    });
+
+    // Now Alice's stale append resolves — must be dropped cleanly
+    await act(async () => {
+      appendDef.resolve(99);
+      await Promise.resolve();
+    });
+
+    // Bob's state remains clean (only Bob's 4.00h slot)
+    expect(screen.getAllByText('4.00h').length).toBeGreaterThan(0);
+    expect(screen.getAllByLabelText('Work start time')).toHaveLength(1);
+    expect((screen.getByLabelText('Work start time') as HTMLInputElement).value).toBe('10:00');
+  });
+
+  it('does not re-register window keydown listener on pending save updates', async () => {
+    const historicalSlots: Slot[] = Array.from({ length: 200 }, (_, i) => ({
+      slotId: `hist-${i}`,
+      rowIndex: i + 2,
+      date: `2025-01-${String((i % 28) + 1).padStart(2, '0')}`,
+      day: 'Wed',
+      slotType: 'work',
+      start: '09:00',
+      end: '17:00',
+      hours: 8,
+      notes: '',
+    }));
+    const activeSlot: Slot = {
+      slotId: '2026-12-20|work|07:00|202',
+      rowIndex: 202,
+      date: '2026-12-20',
+      day: 'Sun',
+      slotType: 'work',
+      start: '07:00',
+      end: '15:00',
+      hours: 8,
+      notes: '',
+    };
+    mockReadEmployeeSlots.mockResolvedValue([...historicalSlots, activeSlot]);
+    const updateDef = deferred<void>();
+    mockUpdateRow.mockReturnValueOnce(updateDef.promise);
+
+    renderEntryPage('/entry?date=2026-12-20');
+
+    await waitFor(() => {
+      expect(screen.getAllByText('8.00h').length).toBeGreaterThan(0);
+    });
+
+    const addSpy = vi.spyOn(window, 'addEventListener');
+    const removeSpy = vi.spyOn(window, 'removeEventListener');
+
+    // Trigger an update on the existing slot -> changes pending state twice (saving: true -> cleared)
+    const endInput = screen.getByLabelText('Work end time');
+    fireEvent.focus(endInput);
+    fireEvent.change(endInput, { target: { value: '16:00' } });
+    fireEvent.blur(endInput);
+
+    await waitFor(() => {
+      expect(screen.getByText('Saving…')).toBeTruthy();
+    });
+
+    await act(async () => {
+      updateDef.resolve(undefined);
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByText('Saving…')).toBeNull();
+    });
+
+    // Clearing pending state (a routine pending-only render) must NOT re-bind keydown.
+    // Note: the initial slot change mutates `slots` -> `slotsByDate` -> `queueFocusOnDay`,
+    // which legitimately updates keydown once; resolving `updateDef` only mutates `pending`
+    // and must register 0 additional keydown listeners.
+    const keydownAdds = addSpy.mock.calls.filter((c) => c[0] === 'keydown');
+    const keydownRemoves = removeSpy.mock.calls.filter((c) => c[0] === 'keydown');
+    expect(keydownAdds.length).toBeLessThanOrEqual(1);
+    expect(keydownRemoves.length).toBeLessThanOrEqual(1);
+
+    addSpy.mockRestore();
+    removeSpy.mockRestore();
+  });
+});
