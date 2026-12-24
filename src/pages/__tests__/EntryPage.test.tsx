@@ -629,6 +629,65 @@ describe('EntryPage slot sync and performance', () => {
     expect(mockAppendRows).not.toHaveBeenCalled();
   });
 
+  it('puts a value back after a save that timed out but reached the sheet', async () => {
+    let row = sheetRow(2, '07:00', '15:00');
+    mockReadEmployeeSlots.mockImplementation(async () => [row]);
+    mockReadEmployeeRow.mockImplementation(async () => row);
+    mockUpdateRow
+      .mockImplementationOnce(async () => {
+        row = sheetRow(2, '07:00', '16:00');
+        throw new SheetsApiError(504, 'timed out');
+      })
+      .mockResolvedValue(undefined);
+
+    renderEntryPage('/entry?date=2026-12-20');
+    const end = await screen.findByLabelText('Work end time');
+    for (const value of ['1600', '1500']) {
+      fireEvent.focus(end);
+      fireEvent.change(end, { target: { value } });
+      fireEvent.blur(end);
+      if (value === '1600') await screen.findByRole('button', { name: /retry/i });
+    }
+    await waitFor(() => expect(mockUpdateRow).toHaveBeenCalledTimes(2));
+    expect(mockUpdateRow.mock.calls[1]![3]).toContain("'15:00");
+    expect((end as HTMLInputElement).value).toBe('15:00');
+  });
+
+  it('shows a timed-out entry once after another entry is saved', async () => {
+    const sheet: Slot[] = [];
+    mockReadEmployeeSlots.mockImplementation(async () => [...sheet]);
+    mockAppendRows
+      .mockImplementationOnce(async () => {
+        sheet.push(sheetRow(2, '07:00', '15:00'));
+        throw new SheetsApiError(504, 'timed out');
+      })
+      .mockResolvedValue(3);
+
+    renderEntryPage('/entry?date=2026-12-20');
+    await screen.findByLabelText('Work start time');
+    const type = (index: number, from: string, to: string): void => {
+      const start = screen.getAllByLabelText('Work start time')[index]!;
+      fireEvent.focus(start);
+      fireEvent.change(start, { target: { value: from } });
+      fireEvent.blur(start);
+      const at = screen
+        .getAllByLabelText('Work start time')
+        .findIndex((el) => (el as HTMLInputElement).value.replace(':', '') === from);
+      const end = screen.getAllByLabelText('Work end time')[at]!;
+      fireEvent.focus(end);
+      fireEvent.change(end, { target: { value: to } });
+      fireEvent.blur(end);
+    };
+    type(0, '0700', '1500');
+    await screen.findByRole('button', { name: /retry/i });
+    fireEvent.click(screen.getByText('Add work slot'));
+    type(0, '1700', '1800');
+
+    await waitFor(() => expect(mockAppendRows).toHaveBeenCalledTimes(2));
+    const starts = screen.getAllByLabelText('Work start time') as HTMLInputElement[];
+    expect(starts.map((e) => e.value)).toEqual(['07:00', '17:00']);
+  });
+
   it('still saves an entry that waits in the queue when the user switches employee', async () => {
     mockReadEmployeeSlots.mockResolvedValue([]);
     const first = deferred<number | null>();

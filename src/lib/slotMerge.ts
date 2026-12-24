@@ -6,6 +6,12 @@ export function slotKey(slot: Pick<Slot, 'date' | 'slotType' | 'start'>): string
   return `${slot.date}|${slot.slotType}|${slot.start}`;
 }
 
+const FIELDS = ['date', 'slotType', 'start', 'end', 'notes'] as const;
+
+export function sameEntry(a: Slot, b: Slot): boolean {
+  return FIELDS.every((f) => a[f] === b[f]);
+}
+
 /**
  * Join a local edit with what the sheet holds now. `base` is what the sheet held
  * when this page last looked: a field the user didn't change since then takes the
@@ -23,8 +29,7 @@ export function joinEdit(local: Slot, base: Slot | undefined, row: Slot): Slot {
     end: pick('end'),
     notes: pick('notes'),
   };
-  const fields = ['rowIndex', 'date', 'slotType', 'start', 'end', 'notes'] as const;
-  if (fields.every((f) => joined[f] === local[f])) return local;
+  if (joined.rowIndex === local.rowIndex && sameEntry(joined, local)) return local;
   const complete = isValidHHMM(joined.start) && isValidHHMM(joined.end);
   return complete
     ? { ...joined, hours: calculateHours(joined.start, joined.end, joined.slotType) }
@@ -34,12 +39,12 @@ export function joinEdit(local: Slot, base: Slot | undefined, row: Slot): Slot {
 export type MergeOptions = {
   /** The entry as the sheet held it when this page last looked, by slotId. */
   base: (slotId: string) => Slot | undefined;
-  /** Another key the sheet may hold for an entry: that of a write without a clear answer. */
-  tried?: (slotId: string) => string | undefined;
+  /** An update without a clear answer: the sheet may hold this in place of `base`. */
+  tried?: (slotId: string) => Slot | undefined;
   /** True when the local entry has an edit that is not in the sheet yet. */
   keepLocal: (slotId: string) => boolean;
-  /** An entry that was sent to the sheet as a new row, without word of the row it got. */
-  sent?: Slot;
+  /** Entries that were sent to the sheet as new rows, without word of the row they got. */
+  sent?: readonly Slot[];
 };
 
 export type MergeResult = {
@@ -60,7 +65,7 @@ export type MergeResult = {
 export function mergeSlots(
   prev: readonly Slot[],
   fresh: readonly Slot[],
-  { base, tried, keepLocal, sent }: MergeOptions,
+  { base, tried, keepLocal, sent = [] }: MergeOptions,
 ): MergeResult {
   const localOf = new Map<Slot, Slot>();
   const open = new Set(fresh);
@@ -68,8 +73,13 @@ export function mergeSlots(
     open.delete(row);
     localOf.set(row, local);
   };
-  const isRowOf = (local: Slot, row: Slot): boolean =>
-    slotKey(row) === slotKey(base(local.slotId) ?? local) || slotKey(row) === tried?.(local.slotId);
+  const isRowOf = (local: Slot, row: Slot): boolean => {
+    const attempt = tried?.(local.slotId);
+    return (
+      slotKey(row) === slotKey(base(local.slotId) ?? local) ||
+      (attempt !== undefined && slotKey(row) === slotKey(attempt))
+    );
+  };
 
   const saved = prev.filter((s) => s.rowIndex !== undefined);
   const moved: Slot[] = [];
@@ -86,9 +96,9 @@ export function mergeSlots(
       .sort((a, b) => distance(a) - distance(b))[0];
     if (row) claim(local, row);
   }
-  if (sent) {
-    const local = prev.find((s) => s.slotId === sent.slotId && s.rowIndex === undefined);
-    const row = [...open].reverse().find((r) => slotKey(r) === slotKey(sent) && r.end === sent.end);
+  for (const one of sent) {
+    const local = prev.find((s) => s.slotId === one.slotId && s.rowIndex === undefined);
+    const row = [...open].reverse().find((r) => slotKey(r) === slotKey(one) && r.end === one.end);
     if (row && local) claim(local, row);
   }
 
@@ -105,7 +115,8 @@ export function mergeSlots(
     }
     rows.set(slotId, row);
     if (!local || !keepLocal(slotId)) return { ...row, slotId };
-    return joinEdit(local, base(slotId) ?? (sent?.slotId === slotId ? sent : undefined), row);
+    const known = [tried?.(slotId), sent.find((s) => s.slotId === slotId)];
+    return joinEdit(local, known.find((s) => s && sameEntry(s, row)) ?? base(slotId), row);
   });
   return { slots: [...slots, ...drafts], rows };
 }

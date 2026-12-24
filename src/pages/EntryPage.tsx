@@ -21,7 +21,7 @@ import { dayAbbrev, formatWeekRange, parseISODate, toISODate } from '@/lib/dateU
 import { calculateHours, formatHours, isValidHHMM } from '@/lib/timeUtils';
 import { EMPLOYEE_RANGE } from '@/lib/constants';
 import { tabQueueKey, TabWriteQueue } from '@/lib/tabWriteQueue';
-import { joinEdit, mergeSlots, slotKey } from '@/lib/slotMerge';
+import { joinEdit, mergeSlots, sameEntry, slotKey } from '@/lib/slotMerge';
 import type { Slot, SlotType } from '@/types';
 
 type PendingState = { saving?: boolean; error?: string | null };
@@ -119,8 +119,8 @@ export function EntryPage(): JSX.Element {
   const queuedRef = useRef<Set<string>>(new Set());
   // What the sheet held for an entry when this page last looked.
   const baseRef = useRef<Map<string, Slot>>(new Map());
-  // The key of an update without a clear answer: the row may hold it or the old one.
-  const triedRef = useRef<Map<string, string>>(new Map());
+  // An update without a clear answer: the row may hold this or what it held before.
+  const triedRef = useRef<Map<string, Slot>>(new Map());
   // New entries that were sent without a clear answer. They are looked up in the
   // sheet before they are sent again, so an entry is never added twice.
   const sentRef = useRef<Map<string, Slot>>(new Map());
@@ -142,18 +142,21 @@ export function EntryPage(): JSX.Element {
 
   /** Take over a fresh read. Edits that are not in the sheet yet are kept. */
   const takeFresh = useCallback(
-    (list: string, fresh: Slot[], options: { editing?: string; sent?: Slot } = {}): void => {
+    (list: string, fresh: Slot[], editing?: string): void => {
       updateSlots(list, (prev) => {
         const { slots: next, rows } = mergeSlots(prev, fresh, {
           base: (id) => baseRef.current.get(entryKey(list, id)),
           tried: (id) => triedRef.current.get(entryKey(list, id)),
           keepLocal: (id) =>
-            id === options.editing ||
+            id === editing ||
             queuedRef.current.has(entryKey(list, id)) ||
             failedRef.current.has(entryKey(list, id)),
-          sent: options.sent,
+          sent: prev.flatMap((s) => sentRef.current.get(entryKey(list, s.slotId)) ?? []),
         });
-        for (const [id, row] of rows) baseRef.current.set(entryKey(list, id), row);
+        for (const [id, row] of rows) {
+          baseRef.current.set(entryKey(list, id), row);
+          deletedRef.current.delete(entryKey(list, id)); // put back by someone else
+        }
         return next;
       });
     },
@@ -443,9 +446,10 @@ export function EntryPage(): JSX.Element {
       if (rowIndex !== undefined) {
         const row = await run((t) => readEmployeeRow(sheetId, forTab, rowIndex, t));
         const base = baseRef.current.get(key);
-        if (row && base && [slotKey(base), triedRef.current.get(key)].includes(slotKey(row))) {
+        const tried = triedRef.current.get(key);
+        if (row && [base, tried].some((s) => s && slotKey(s) === slotKey(row))) {
           const now = findSlot(list, slotId);
-          const joined = now && joinEdit(now, base, row);
+          const joined = now && joinEdit(now, tried && sameEntry(tried, row) ? tried : base, row);
           if (joined && joined !== now) {
             updateSlots(list, (prev) => prev.map((s) => (s === now ? joined : s)));
           }
@@ -454,7 +458,7 @@ export function EntryPage(): JSX.Element {
         }
       }
       const fresh = await run((t) => readEmployeeSlots(sheetId, forTab, t, { bypassCache: true }));
-      takeFresh(list, fresh, { editing: slotId, sent: sentRef.current.get(key) });
+      takeFresh(list, fresh, slotId);
       return findSlot(list, slotId);
     },
     [run, sheetId, findSlot, takeFresh, updateSlots],
@@ -490,9 +494,11 @@ export function EntryPage(): JSX.Element {
       const rowIndex = slot.rowIndex;
       if (rowIndex !== undefined) {
         sentRef.current.delete(key);
-        const fields = ['date', 'slotType', 'start', 'end', 'notes'] as const;
-        if (base && fields.every((f) => base[f] === slot[f])) return;
-        triedRef.current.set(key, slotKey(slot));
+        if (base && sameEntry(base, slot)) {
+          triedRef.current.delete(key);
+          return;
+        }
+        triedRef.current.set(key, slot);
         await run((t) => updateRow(sheetId, forTab, rowIndex, row, t, `A${rowIndex}:G${rowIndex}`));
         triedRef.current.delete(key);
         baseRef.current.set(key, slot);
