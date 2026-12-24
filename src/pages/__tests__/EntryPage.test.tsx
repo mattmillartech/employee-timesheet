@@ -58,6 +58,7 @@ vi.mock('sonner', () => ({
 
 import { EntryPage } from '../EntryPage';
 import { SheetsApiError } from '@/lib/sheetsApi';
+import { calculateHours } from '@/lib/timeUtils';
 
 function deferred<T>(): {
   promise: Promise<T>;
@@ -93,7 +94,7 @@ function sheetRow(rowIndex: number, start: string, end: string, date = '2026-12-
     slotType: 'work',
     start,
     end,
-    hours: 2,
+    hours: calculateHours(start, end, 'work'),
     notes: '',
   };
 }
@@ -112,8 +113,9 @@ describe('EntryPage slot sync and performance', () => {
     cleanup();
   });
 
-  it('rapid multi-day entry preserves all slots, keeps focus, sends 1 appendRows per slot under StrictMode, and performs 0 post-append reloads', async () => {
-    mockReadEmployeeSlots.mockResolvedValue([]);
+  it('rapid multi-day entry preserves all slots, keeps focus, sends 1 appendRows per slot under StrictMode, and reads the sheet once before each append and never after', async () => {
+    const sheet: Slot[] = [];
+    mockReadEmployeeSlots.mockImplementation(async () => [...sheet]);
     const d1 = deferred<number | null>();
     const d2 = deferred<number | null>();
     const d3 = deferred<number | null>();
@@ -162,7 +164,10 @@ describe('EntryPage slot sync and performance', () => {
 
     // Resolve Day 1 & Day 2 appends while user is focused on Day 3's Start input
     await act(async () => {
+      sheet.push(sheetRow(2, '07:00', '15:00', '2026-12-20'));
       d1.resolve(2);
+      await waitFor(() => expect(mockAppendRows).toHaveBeenCalledTimes(2));
+      sheet.push(sheetRow(3, '08:00', '16:00', '2026-12-21'));
       d2.resolve(3);
       await Promise.resolve();
     });
@@ -177,14 +182,15 @@ describe('EntryPage slot sync and performance', () => {
     fireEvent.change(end2, { target: { value: '1700' } });
     fireEvent.keyDown(end2, { key: 'Enter' });
 
+    await waitFor(() => expect(mockAppendRows).toHaveBeenCalledTimes(3));
     await act(async () => {
       d3.resolve(4);
       await Promise.resolve();
     });
 
-    // Exactly 1 appendRows per slot (3 total, no StrictMode duplicates) and 0 post-append reads
+    // Exactly 1 appendRows per slot (3 total, no StrictMode duplicates) and one read before each
     expect(mockAppendRows).toHaveBeenCalledTimes(3);
-    expect(mockReadEmployeeSlots).toHaveBeenCalledTimes(readsAfterInit);
+    expect(mockReadEmployeeSlots).toHaveBeenCalledTimes(readsAfterInit + 3);
     // Week total reflects all three 8h shifts = 24.00h
     expect(screen.getByText('24.00h')).toBeTruthy();
   });
@@ -512,12 +518,14 @@ describe('EntryPage slot sync and performance', () => {
     let sheet: Slot[] = [];
     const sheetAfter = [sheetRow(2, '07:00', '15:00')];
     mockReadEmployeeSlots.mockImplementation(async () => sheet);
-    mockAppendRows.mockRejectedValueOnce(new SheetsApiError(504, 'timed out'));
+    mockAppendRows.mockImplementationOnce(async () => {
+      sheet = sheetAfter;
+      throw new SheetsApiError(504, 'timed out');
+    });
     mockUpdateRow.mockResolvedValue(undefined);
 
     renderEntryPage('/entry?date=2026-12-20');
     const start = await screen.findByLabelText('Work start time');
-    sheet = sheetAfter;
     const end = screen.getByLabelText('Work end time');
     fireEvent.focus(start);
     fireEvent.change(start, { target: { value: '0700' } });
@@ -527,9 +535,10 @@ describe('EntryPage slot sync and performance', () => {
     const retry = await screen.findByRole('button', { name: /retry/i });
     fireEvent.click(retry);
 
-    await waitFor(() => expect(mockUpdateRow).toHaveBeenCalledTimes(1));
-    expect(mockUpdateRow.mock.calls[0]![2]).toBe(2);
+    await waitFor(() => expect(screen.queryByRole('button', { name: /retry/i })).toBeNull());
+    // Found in the sheet as it was typed, so there is nothing left to write.
     expect(mockAppendRows).toHaveBeenCalledTimes(1);
+    expect(mockUpdateRow).not.toHaveBeenCalled();
     expect(screen.getAllByLabelText('Work start time')).toHaveLength(1);
   });
 
@@ -553,6 +562,71 @@ describe('EntryPage slot sync and performance', () => {
     await waitFor(() => expect(screen.getAllByLabelText('Work end time')).toHaveLength(1));
     expect(mockDeleteRow).toHaveBeenCalledTimes(1);
     expect((screen.getByLabelText('Work start time') as HTMLInputElement).value).toBe('10:00');
+  });
+
+  it('keeps an edit that could not be saved when another save finds that rows moved', async () => {
+    let sheet = [sheetRow(2, '01:00', '02:00'), sheetRow(3, '07:00', '09:00'), sheetRow(4, '10:00', '12:00')];
+    mockReadEmployeeSlots.mockImplementation(async () => sheet);
+    mockReadEmployeeRow.mockImplementation(async (...a: unknown[]) => sheet.find((r) => r.rowIndex === a[2]) ?? null);
+    mockUpdateRow
+      .mockRejectedValueOnce(new SheetsApiError(429, 'busy'))
+      .mockResolvedValue(undefined);
+
+    renderEntryPage('/entry?date=2026-12-20');
+    await waitFor(() => expect(screen.getAllByLabelText('Work end time')).toHaveLength(3));
+    const commit = (value: string, input: HTMLElement): void => {
+      fireEvent.focus(input);
+      fireEvent.change(input, { target: { value } });
+      fireEvent.blur(input);
+    };
+    commit('0930', screen.getAllByLabelText('Work end time')[1]!);
+    await screen.findByRole('button', { name: /retry/i });
+    sheet = [sheetRow(2, '07:00', '09:00'), sheetRow(3, '10:00', '12:00')];
+    commit('1230', screen.getAllByLabelText('Work end time')[2]!);
+
+    await waitFor(() => expect(mockUpdateRow).toHaveBeenCalledTimes(2));
+    expect(mockUpdateRow.mock.calls[1]![2]).toBe(3);
+    const ends = screen.getAllByLabelText('Work end time') as HTMLInputElement[];
+    expect(ends.map((e) => e.value)).toEqual(['09:30', '12:30']);
+
+    fireEvent.click(screen.getByRole('button', { name: /retry/i }));
+    await waitFor(() => expect(mockUpdateRow).toHaveBeenCalledTimes(3));
+    expect(mockUpdateRow.mock.calls[2]![2]).toBe(2);
+    expect(mockUpdateRow.mock.calls[2]![3]).toContain("'09:30");
+  });
+
+  it('keeps what someone else changed in the same entry', async () => {
+    mockReadEmployeeSlots.mockResolvedValue([sheetRow(2, '07:00', '15:00')]);
+    mockReadEmployeeRow.mockResolvedValue({ ...sheetRow(2, '07:00', '16:00'), notes: 'late' });
+    mockUpdateRow.mockResolvedValue(undefined);
+
+    renderEntryPage('/entry?date=2026-12-20');
+    const start = await screen.findByLabelText('Work start time');
+    fireEvent.focus(start);
+    fireEvent.change(start, { target: { value: '0730' } });
+    fireEvent.blur(start);
+
+    await waitFor(() => expect(mockUpdateRow).toHaveBeenCalledTimes(1));
+    expect(mockUpdateRow.mock.calls[0]![3]).toEqual(
+      expect.arrayContaining(["'07:30", "'16:00", 'late']),
+    );
+  });
+
+  it('does not add a second entry with the same start', async () => {
+    let sheet: Slot[] = [];
+    mockReadEmployeeSlots.mockImplementation(async () => sheet);
+    renderEntryPage('/entry?date=2026-12-20');
+    const start = await screen.findByLabelText('Work start time');
+    const end = screen.getByLabelText('Work end time');
+    sheet = [sheetRow(2, '07:00', '15:00')]; // added elsewhere
+    fireEvent.focus(start);
+    fireEvent.change(start, { target: { value: '0700' } });
+    fireEvent.focus(end);
+    fireEvent.change(end, { target: { value: '1400' } });
+    fireEvent.blur(end);
+
+    await screen.findByRole('button', { name: /retry/i });
+    expect(mockAppendRows).not.toHaveBeenCalled();
   });
 
   it('still saves an entry that waits in the queue when the user switches employee', async () => {

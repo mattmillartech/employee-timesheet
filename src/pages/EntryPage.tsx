@@ -21,16 +21,16 @@ import { dayAbbrev, formatWeekRange, parseISODate, toISODate } from '@/lib/dateU
 import { calculateHours, formatHours, isValidHHMM } from '@/lib/timeUtils';
 import { EMPLOYEE_RANGE } from '@/lib/constants';
 import { tabQueueKey, TabWriteQueue } from '@/lib/tabWriteQueue';
-import { mergeSlots, slotKey } from '@/lib/slotMerge';
+import { joinEdit, mergeSlots, slotKey } from '@/lib/slotMerge';
 import type { Slot, SlotType } from '@/types';
 
 type PendingState = { saving?: boolean; error?: string | null };
 type PendingMap = Record<string, PendingState>;
 type FocusTarget = { slotId: string; field: 'start' | 'end' };
 
-/** slotIds are only unique within one employee's tab. */
-function entryKey(tab: string, slotId: string): string {
-  return `${tab}::${slotId}`;
+/** slotIds are only unique within one employee's list. */
+function entryKey(list: string, slotId: string): string {
+  return `${list}::${slotId}`;
 }
 
 // Shared by every visit to the page, so a reload after coming back waits for
@@ -106,36 +106,54 @@ export function EntryPage(): JSX.Element {
   // Monotonic counter bumped on every employee switch so stale async responses
   // (including A -> B -> A switches) are safely ignored.
   const tabEpochRef = useRef<number>(0);
+  // One list per employee and sheet, named by its key in the write queue.
+  const listOnScreenRef = useRef('');
+  listOnScreenRef.current = tabQueueKey(sheetId, selectedTab);
   // The local rows of every employee opened here. This is the source of truth:
   // queued writes read it when their turn comes, also after a switch to another
   // employee. `slots` in state is the copy that is on screen.
-  const slotsByTabRef = useRef<Map<string, Slot[]>>(new Map());
-  // Rows with a write in the queue that has not started yet. A later edit of
-  // such a row needs no second write: the first one sends the newest values.
-  const queuedWritesRef = useRef<Set<string>>(new Set());
-  // What the sheet holds for a row, as far as this page knows: the key it read or
-  // wrote last, plus the key of a write that failed without a clear answer.
-  const sheetKeysRef = useRef<Map<string, Set<string>>>(new Map());
-  // New rows that were sent without a clear answer. They are looked up in the
+  const listsRef = useRef<Map<string, Slot[]>>(new Map());
+  // The maps below are all by entryKey.
+  // Entries with a write in the queue that has not started yet. A later edit
+  // needs no second write: the first one sends the newest values.
+  const queuedRef = useRef<Set<string>>(new Set());
+  // What the sheet held for an entry when this page last looked.
+  const baseRef = useRef<Map<string, Slot>>(new Map());
+  // The key of an update without a clear answer: the row may hold it or the old one.
+  const triedRef = useRef<Map<string, string>>(new Map());
+  // New entries that were sent without a clear answer. They are looked up in the
   // sheet before they are sent again, so an entry is never added twice.
   const sentRef = useRef<Map<string, Slot>>(new Map());
+  // Entries whose last save failed, with the reason. Their edit must not be lost.
+  const failedRef = useRef<Map<string, string>>(new Map());
+  const deletedRef = useRef<Set<string>>(new Set());
 
-  const updateSlots = useCallback((tab: string, change: (prev: Slot[]) => Slot[]): void => {
-    const next = change(slotsByTabRef.current.get(tab) ?? []);
-    slotsByTabRef.current.set(tab, next);
-    if (tab === selectedTabRef.current) setSlots(next);
+  const updateSlots = useCallback((list: string, change: (prev: Slot[]) => Slot[]): void => {
+    const next = change(listsRef.current.get(list) ?? []);
+    listsRef.current.set(list, next);
+    if (list === listOnScreenRef.current) setSlots(next);
   }, []);
 
-  /** Take over a fresh read. Edits of `editing` and of rows with a waiting write are kept. */
+  const findSlot = useCallback(
+    (list: string, slotId: string): Slot | undefined =>
+      listsRef.current.get(list)?.find((s) => s.slotId === slotId),
+    [],
+  );
+
+  /** Take over a fresh read. Edits that are not in the sheet yet are kept. */
   const takeFresh = useCallback(
-    (tab: string, fresh: Slot[], options: { editing?: string; sent?: Slot } = {}): void => {
-      updateSlots(tab, (prev) => {
-        const { slots: next, keys } = mergeSlots(prev, fresh, {
-          sheetKeys: (id) => sheetKeysRef.current.get(entryKey(tab, id)),
-          keepLocal: (id) => id === options.editing || queuedWritesRef.current.has(entryKey(tab, id)),
+    (list: string, fresh: Slot[], options: { editing?: string; sent?: Slot } = {}): void => {
+      updateSlots(list, (prev) => {
+        const { slots: next, rows } = mergeSlots(prev, fresh, {
+          base: (id) => baseRef.current.get(entryKey(list, id)),
+          tried: (id) => triedRef.current.get(entryKey(list, id)),
+          keepLocal: (id) =>
+            id === options.editing ||
+            queuedRef.current.has(entryKey(list, id)) ||
+            failedRef.current.has(entryKey(list, id)),
           sent: options.sent,
         });
-        for (const [id, key] of keys) sheetKeysRef.current.set(entryKey(tab, id), new Set([key]));
+        for (const [id, row] of rows) baseRef.current.set(entryKey(list, id), row);
         return next;
       });
     },
@@ -179,37 +197,62 @@ export function EntryPage(): JSX.Element {
     if (first) setSelectedTab(first.tabName);
   }, [activeEmployees, requestedTab, selectedTab]);
 
+  const markPending = useCallback((slotId: string, next: PendingState): void => {
+    setPending((prev) => ({ ...prev, [slotId]: { ...prev[slotId], ...next } }));
+  }, []);
+
+  const clearPending = useCallback((slotId: string): void => {
+    setPending((prev) => {
+      if (!(slotId in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[slotId];
+      return copy;
+    });
+  }, []);
+
   const reload = useCallback(async (): Promise<void> => {
     if (!selectedTab || !sheetId) return;
     const forTab = selectedTab;
+    const list = tabQueueKey(sheetId, forTab);
     const forEpoch = tabEpochRef.current;
     const isCurrent = (): boolean =>
-      forTab === selectedTabRef.current && tabEpochRef.current === forEpoch;
+      list === listOnScreenRef.current && tabEpochRef.current === forEpoch;
     setLoading(true);
     setLoadError(null);
     try {
       // In the queue, so the read comes after writes that are still waiting.
-      await tabWriteQueue.enqueue(tabQueueKey(sheetId, forTab), async () => {
+      await tabWriteQueue.enqueue(list, async () => {
         if (!isCurrent()) return;
-        const fresh = await run((t) => readEmployeeSlots(sheetId, forTab, t));
+        const fresh = await run((t) =>
+          readEmployeeSlots(sheetId, forTab, t, { bypassCache: true }),
+        );
         // The user may have switched employees mid-fetch — drop stale results.
         if (!isCurrent()) return;
-        const sameTab = loadedTabRef.current === forTab;
+        if (loadedTabRef.current !== forTab) {
+          // Back at this employee: empty rows from the last visit are not worth keeping.
+          updateSlots(list, (prev) =>
+            prev.filter((s) => s.rowIndex !== undefined || s.start || s.end || s.notes),
+          );
+        }
         loadedTabRef.current = forTab;
-        if (!sameTab) updateSlots(forTab, () => []);
-        takeFresh(forTab, fresh);
+        takeFresh(list, fresh);
+        // Entries that could not be saved on the last visit say so again.
+        for (const s of listsRef.current.get(list) ?? []) {
+          const error = failedRef.current.get(entryKey(list, s.slotId));
+          if (error) markPending(s.slotId, { saving: false, error });
+        }
       });
     } catch (err) {
       if (isCurrent()) setLoadError(err instanceof Error ? err.message : String(err));
     } finally {
       if (isCurrent()) setLoading(false);
     }
-  }, [run, sheetId, selectedTab, takeFresh, updateSlots]);
+  }, [run, sheetId, selectedTab, takeFresh, updateSlots, markPending]);
 
   // When the employee changes, wipe any slot state left over from the previous
   // employee, bump the tab epoch (so a read for the previous employee is
-  // dropped; its queued writes still go out), invalidate loadedTabRef (so the merged effect skips
-  // until reload completes), and reset smart-default. Runs BEFORE the reload
+  // dropped; its queued writes still go out), invalidate loadedTabRef (so the merged
+  // effect skips until reload completes), and reset smart-default. Runs BEFORE the reload
   // effect so reload() captures the new epoch.
   useEffect(() => {
     tabEpochRef.current += 1;
@@ -217,7 +260,7 @@ export function EntryPage(): JSX.Element {
     setPending({});
     smartDefaultAppliedRef.current = '';
     loadedTabRef.current = '';
-  }, [selectedTab]);
+  }, [selectedTab, sheetId]);
 
   useEffect(() => {
     void reload();
@@ -287,7 +330,7 @@ export function EntryPage(): JSX.Element {
     const currentCount = (slotsByDate.get(week.selectedDate) ?? []).length;
     if (currentCount === 0) {
       const fresh = newSlot(week.selectedDate, 'work');
-      updateSlots(selectedTab, (prev) => [...prev, fresh]);
+      updateSlots(listOnScreenRef.current, (prev) => [...prev, fresh]);
       pendingFocusRef.current = { slotId: fresh.slotId, field: 'start' };
     }
   }, [loading, requestedDateISO, selectedTab, slotsByDate, updateSlots, week]);
@@ -386,49 +429,109 @@ export function EntryPage(): JSX.Element {
     return () => window.removeEventListener('keydown', handler);
   }, [week, queueFocusOnDay]);
 
-  const markPending = useCallback((slotId: string, next: PendingState): void => {
-    setPending((prev) => ({ ...prev, [slotId]: { ...prev[slotId], ...next } }));
-  }, []);
-
-  const clearPending = useCallback((slotId: string): void => {
-    setPending((prev) => {
-      if (!(slotId in prev)) return prev;
-      const copy = { ...prev };
-      delete copy[slotId];
-      return copy;
-    });
-  }, []);
 
   /**
-   * Find the row an entry is on right now. Someone else may have added or deleted
-   * rows since the page read them, so the row is read again before it is written
-   * to; when it holds something else, the whole tab is read and the entry found by
-   * its key. Returns null when the entry is no longer in the sheet.
+   * Find an entry in the sheet right now and take over what changed there. Someone
+   * else may have added, deleted or edited rows since the page read them, so the row
+   * is read again before it is written to; when it holds something else, the whole
+   * tab is read. Returns the entry, or undefined when it is no longer in the sheet.
    */
-  const findRow = useCallback(
-    async (forTab: string, slot: Slot, rowIndex: number): Promise<number | null> => {
-      const known = sheetKeysRef.current.get(entryKey(forTab, slot.slotId));
-      const row = await run((t) => readEmployeeRow(sheetId, forTab, rowIndex, t));
-      if (row && (known ?? new Set([slotKey(slot)])).has(slotKey(row))) return rowIndex;
+  const lookUp = useCallback(
+    async (forTab: string, list: string, slotId: string): Promise<Slot | undefined> => {
+      const key = entryKey(list, slotId);
+      const rowIndex = findSlot(list, slotId)?.rowIndex;
+      if (rowIndex !== undefined) {
+        const row = await run((t) => readEmployeeRow(sheetId, forTab, rowIndex, t));
+        const base = baseRef.current.get(key);
+        if (row && base && [slotKey(base), triedRef.current.get(key)].includes(slotKey(row))) {
+          const now = findSlot(list, slotId);
+          const joined = now && joinEdit(now, base, row);
+          if (joined && joined !== now) {
+            updateSlots(list, (prev) => prev.map((s) => (s === now ? joined : s)));
+          }
+          baseRef.current.set(key, row);
+          return findSlot(list, slotId);
+        }
+      }
       const fresh = await run((t) => readEmployeeSlots(sheetId, forTab, t, { bypassCache: true }));
-      takeFresh(forTab, fresh, { editing: slot.slotId });
-      const now = slotsByTabRef.current.get(forTab)?.find((s) => s.slotId === slot.slotId);
-      return now?.rowIndex ?? null;
+      takeFresh(list, fresh, { editing: slotId, sent: sentRef.current.get(key) });
+      return findSlot(list, slotId);
     },
-    [run, sheetId, takeFresh],
+    [run, sheetId, findSlot, takeFresh, updateSlots],
+  );
+
+  /** Write one entry to the sheet. Runs in the write queue. */
+  const writeSlot = useCallback(
+    async (forTab: string, list: string, slotId: string): Promise<void> => {
+      const key = entryKey(list, slotId);
+      const slot = await lookUp(forTab, list, slotId);
+      if (!slot) {
+        throw new Error('this entry is no longer in the sheet. The list now shows what is there.');
+      }
+      const base = slot.rowIndex === undefined ? undefined : baseRef.current.get(key);
+      const twin = (listsRef.current.get(list) ?? []).some(
+        (s) => s.slotId !== slotId && s.rowIndex !== undefined && slotKey(s) === slotKey(slot),
+      );
+      if (twin && (!base || slotKey(base) !== slotKey(slot))) {
+        throw new Error(
+          `there is already a ${slot.slotType} entry at ${slot.start} on this day. Change that one instead.`,
+        );
+      }
+      const complete = isValidHHMM(slot.start) && isValidHHMM(slot.end);
+      const row = slotToRowDerived({
+        date: slot.date,
+        slotType: slot.slotType,
+        start: slot.start,
+        end: slot.end,
+        hours: complete ? calculateHours(slot.start, slot.end, slot.slotType) : 0,
+        notes: slot.notes,
+      });
+
+      const rowIndex = slot.rowIndex;
+      if (rowIndex !== undefined) {
+        sentRef.current.delete(key);
+        const fields = ['date', 'slotType', 'start', 'end', 'notes'] as const;
+        if (base && fields.every((f) => base[f] === slot[f])) return;
+        triedRef.current.set(key, slotKey(slot));
+        await run((t) => updateRow(sheetId, forTab, rowIndex, row, t, `A${rowIndex}:G${rowIndex}`));
+        triedRef.current.delete(key);
+        baseRef.current.set(key, slot);
+        return;
+      }
+
+      sentRef.current.set(key, slot);
+      let added: number | null;
+      try {
+        added = await run((t) => appendRows(sheetId, forTab, [row], t, EMPLOYEE_RANGE));
+      } catch (err) {
+        if (!mayHaveLanded(err)) sentRef.current.delete(key);
+        throw err;
+      }
+      if (added === null) {
+        // Google didn't say where the row went, so read the list again.
+        await lookUp(forTab, list, slotId);
+      } else {
+        const at = added;
+        baseRef.current.set(key, { ...slot, rowIndex: at });
+        updateSlots(list, (prev) =>
+          prev.map((s) => (s.slotId === slotId ? { ...s, rowIndex: at } : s)),
+        );
+      }
+      sentRef.current.delete(key);
+    },
+    [run, sheetId, lookUp, updateSlots],
   );
 
   // Every write for one employee goes through one queue, one at a time. Row
-  // numbers move when a row is deleted, so each write looks its row up in the
-  // local list when its turn comes, never when it was asked for.
+  // numbers move when a row is deleted, so each write looks its row up when its
+  // turn comes, never when it was asked for.
   const persistSlot = useCallback(
     async (slotId: string): Promise<void> => {
       const forTab = selectedTabRef.current;
       if (!forTab || !sheetId) return;
-      const key = entryKey(forTab, slotId);
-      const onScreen = (): boolean => selectedTabRef.current === forTab;
-      const find = (): Slot | undefined =>
-        slotsByTabRef.current.get(forTab)?.find((s) => s.slotId === slotId);
+      const list = tabQueueKey(sheetId, forTab);
+      const key = entryKey(list, slotId);
+      const onScreen = (): boolean => listOnScreenRef.current === list;
       // New rows (no rowIndex yet) wait for a complete start + end pair before
       // appending. Existing rows always write through, even if one field is
       // still malformed — otherwise a row that landed in the sheet with a
@@ -437,90 +540,44 @@ export function EntryPage(): JSX.Element {
       const canWrite = (s: Slot): boolean =>
         s.rowIndex !== undefined || (isValidHHMM(s.start) && isValidHHMM(s.end));
 
-      const asked = find();
+      const asked = findSlot(list, slotId);
       if (!asked || !canWrite(asked)) return;
       markPending(slotId, { saving: true, error: null });
-      if (queuedWritesRef.current.has(key)) return;
-      queuedWritesRef.current.add(key);
+      if (queuedRef.current.has(key)) return;
+      queuedRef.current.add(key);
 
-      await tabWriteQueue.enqueue(tabQueueKey(sheetId, forTab), async () => {
-        queuedWritesRef.current.delete(key);
-        const slot = find();
-        if (!slot || !canWrite(slot)) {
+      await tabWriteQueue.enqueue(list, async () => {
+        queuedRef.current.delete(key);
+        const slot = findSlot(list, slotId);
+        if (deletedRef.current.has(key) || (slot && !canWrite(slot))) {
           if (onScreen()) clearPending(slotId);
           return;
         }
-        const complete = isValidHHMM(slot.start) && isValidHHMM(slot.end);
-        const row = slotToRowDerived({
-          date: slot.date,
-          slotType: slot.slotType,
-          start: slot.start,
-          end: slot.end,
-          hours: complete ? calculateHours(slot.start, slot.end, slot.slotType) : 0,
-          notes: slot.notes,
-        });
         try {
-          let rowIndex = slot.rowIndex ?? null;
-          if (rowIndex !== null) {
-            rowIndex = await findRow(forTab, slot, rowIndex);
-            if (rowIndex === null) {
-              throw new Error('this entry is no longer in the sheet. The list now shows what is there.');
-            }
-          } else {
-            const sent = sentRef.current.get(key);
-            if (sent) {
-              const fresh = await run((t) =>
-                readEmployeeSlots(sheetId, forTab, t, { bypassCache: true }),
-              );
-              takeFresh(forTab, fresh, { editing: slotId, sent });
-              rowIndex = find()?.rowIndex ?? null;
-              sentRef.current.delete(key);
-            }
-          }
-
-          if (rowIndex !== null) {
-            const target = rowIndex;
-            // Until Google answers, the row may hold either the old or the new key.
-            const keys = sheetKeysRef.current.get(key) ?? new Set<string>();
-            sheetKeysRef.current.set(key, new Set([...keys, slotKey(slot)]));
-            await run((t) => updateRow(sheetId, forTab, target, row, t, `A${target}:G${target}`));
-            sheetKeysRef.current.set(key, new Set([slotKey(slot)]));
-          } else {
-            sentRef.current.set(key, slot);
-            const added = await run((t) => appendRows(sheetId, forTab, [row], t, EMPLOYEE_RANGE));
-            if (added !== null) {
-              sheetKeysRef.current.set(key, new Set([slotKey(slot)]));
-              updateSlots(forTab, (prev) =>
-                prev.map((s) => (s.slotId === slotId ? { ...s, rowIndex: added } : s)),
-              );
-            } else {
-              // Google didn't say where the row went, so read the list again.
-              const fresh = await run((t) =>
-                readEmployeeSlots(sheetId, forTab, t, { bypassCache: true }),
-              );
-              takeFresh(forTab, fresh, { sent: slot });
-            }
-            sentRef.current.delete(key);
-          }
+          await writeSlot(forTab, list, slotId);
           // An edit made meanwhile has its own write in the queue by now.
-          if (onScreen() && !queuedWritesRef.current.has(key)) clearPending(slotId);
+          if (queuedRef.current.has(key)) return;
+          failedRef.current.delete(key);
+          if (onScreen()) clearPending(slotId);
         } catch (err) {
-          if (!mayHaveLanded(err)) sentRef.current.delete(key);
           const msg = err instanceof Error ? err.message : String(err);
-          if (onScreen()) {
-            if (find()) markPending(slotId, { saving: false, error: msg });
-            else clearPending(slotId);
+          if (findSlot(list, slotId)) {
+            failedRef.current.set(key, msg);
+            if (onScreen()) markPending(slotId, { saving: false, error: msg });
+          } else {
+            failedRef.current.delete(key);
+            if (onScreen()) clearPending(slotId);
           }
           toast.error(`Save failed: ${msg}`);
         }
       });
     },
-    [run, sheetId, updateSlots, takeFresh, findRow, markPending, clearPending],
+    [sheetId, findSlot, writeSlot, markPending, clearPending],
   );
 
   const handleSlotChange = useCallback(
     (slotId: string, partial: Partial<Slot>): void => {
-      updateSlots(selectedTabRef.current, (prev) =>
+      updateSlots(listOnScreenRef.current, (prev) =>
         prev.map((s) => (s.slotId === slotId ? { ...s, ...partial } : s)),
       );
       void persistSlot(slotId);
@@ -532,46 +589,31 @@ export function EntryPage(): JSX.Element {
     async (slotId: string): Promise<void> => {
       const forTab = selectedTabRef.current;
       if (!forTab || !sheetId) return;
-      const onScreen = (): boolean => selectedTabRef.current === forTab;
-      const find = (): Slot | undefined =>
-        slotsByTabRef.current.get(forTab)?.find((s) => s.slotId === slotId);
+      const list = tabQueueKey(sheetId, forTab);
+      const key = entryKey(list, slotId);
+      const onScreen = (): boolean => listOnScreenRef.current === list;
       markPending(slotId, { saving: true, error: null });
-      await tabWriteQueue.enqueue(tabQueueKey(sheetId, forTab), async () => {
-        const key = entryKey(forTab, slotId);
+      await tabWriteQueue.enqueue(list, async () => {
         try {
-          let target = find();
-          const sent = sentRef.current.get(key);
-          if (target && target.rowIndex === undefined && sent) {
-            // The entry may be in the sheet although saving it seemed to fail.
-            const fresh = await run((t) =>
-              readEmployeeSlots(sheetId, forTab, t, { bypassCache: true }),
-            );
-            takeFresh(forTab, fresh, { editing: slotId, sent });
-            target = find();
-          }
           // The entry leaves the screen only after the sheet confirmed: a user who
           // deletes and then navigates would otherwise see it come back.
-          let gone: number | null = null;
-          if (target?.rowIndex !== undefined) {
-            gone = await findRow(forTab, target, target.rowIndex);
-            // Null: it is gone from the sheet already, so there is nothing to delete.
-            if (gone !== null) {
-              const row = gone;
-              await run((t) => deleteRow(sheetId, forTab, row, t));
-            }
-          }
+          const slot = findSlot(list, slotId);
+          const inSheet = slot && (slot.rowIndex !== undefined || sentRef.current.has(key));
+          // Undefined: it is gone from the sheet already, so there is nothing to delete.
+          const row = inSheet ? (await lookUp(forTab, list, slotId))?.rowIndex : undefined;
+          if (row !== undefined) await run((t) => deleteRow(sheetId, forTab, row, t));
           // Rows below move up by one in the sheet, so they do here too.
-          updateSlots(forTab, (prev) =>
+          updateSlots(list, (prev) =>
             prev
               .filter((s) => s.slotId !== slotId)
               .map((s) =>
-                gone !== null && s.rowIndex !== undefined && s.rowIndex > gone
+                row !== undefined && s.rowIndex !== undefined && s.rowIndex > row
                   ? { ...s, rowIndex: s.rowIndex - 1 }
                   : s,
               ),
           );
-          sentRef.current.delete(key);
-          sheetKeysRef.current.delete(key);
+          deletedRef.current.add(key);
+          for (const ref of [baseRef, triedRef, sentRef, failedRef]) ref.current.delete(key);
           if (onScreen()) clearPending(slotId);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -580,13 +622,13 @@ export function EntryPage(): JSX.Element {
         }
       });
     },
-    [run, sheetId, updateSlots, takeFresh, findRow, markPending, clearPending],
+    [run, sheetId, updateSlots, findSlot, lookUp, markPending, clearPending],
   );
 
   const handleAddSlot = useCallback(
     (slotType: SlotType): Slot => {
       const fresh = newSlot(week.selectedDate, slotType);
-      updateSlots(selectedTabRef.current, (prev) => [...prev, fresh]);
+      updateSlots(listOnScreenRef.current, (prev) => [...prev, fresh]);
       pendingFocusRef.current = { slotId: fresh.slotId, field: 'start' };
       return fresh;
     },

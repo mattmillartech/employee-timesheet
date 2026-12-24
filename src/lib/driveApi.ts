@@ -83,22 +83,14 @@ export async function readAppPrefs(
   if (!file) return null;
   // Fetch the file body via resilientFetch (includes AbortController timeout,
   // cache: 'no-store', and bounded retry on transient 429/5xx).
-  let text: string;
-  try {
-    text = await resilientFetch<string>(
-      `${DRIVE_API_BASE}/files/${file.id}?alt=media`,
-      token,
-      undefined,
-      { serviceName: 'Google Drive', responseType: 'text' },
-    );
-  } catch (err) {
-    if (err instanceof SheetsApiError && err.status === 401) {
-      throw err;
-    }
-    // File exists but we can't read it. Return the fileId so a subsequent
-    // write PATCHes it instead of creating a duplicate.
-    return { prefs: {}, fileId: file.id };
-  }
+  // A failed read is thrown, never taken for empty prefs: the caller would write
+  // this browser's own choice over the saved one.
+  const text = await resilientFetch<string>(
+    `${DRIVE_API_BASE}/files/${file.id}?alt=media`,
+    token,
+    undefined,
+    { serviceName: 'Google Drive', responseType: 'text' },
+  );
   if (!text) return { prefs: {}, fileId: file.id };
   try {
     return { prefs: JSON.parse(text) as AppPrefs, fileId: file.id };

@@ -42,8 +42,9 @@ export function DashboardPage(): JSX.Element {
 
   const loadSlots = useCallback(
     async (options?: { bypassCache?: boolean }): Promise<void> => {
-      if (!sheetId || status !== 'ready') return;
+      // Counted first, so a load that is still running for another sheet is dropped.
       latestLoadRef.current += 1;
+      if (!sheetId || status !== 'ready') return;
       const thisLoad = latestLoadRef.current;
       const isLatest = (): boolean => latestLoadRef.current === thisLoad;
       if (employeesToLoad.length === 0) {
