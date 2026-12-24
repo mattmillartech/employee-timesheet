@@ -7,15 +7,17 @@ import { fileURLToPath } from 'node:url';
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const webTestDir = path.join(rootDir, 'tests');
-const sidecarTestDir = path.join(rootDir, 'sidecar', 'test');
+const sidecarDir = path.join(rootDir, 'sidecar');
 
 const webTestFiles = readdirSync(webTestDir)
   .filter((f) => f.endsWith('.test.ts'))
   .map((f) => path.join(webTestDir, f));
 
-const sidecarTestFiles = readdirSync(sidecarTestDir)
-  .filter((f) => f.endsWith('.test.js'))
-  .map((f) => path.join(sidecarTestDir, f));
+const sidecarTestFiles = ['.', 'lib', 'test'].flatMap((dir) =>
+  readdirSync(path.join(sidecarDir, dir))
+    .filter((f) => f.endsWith('.test.js'))
+    .map((f) => path.join(sidecarDir, dir, f)),
+);
 
 const outDir = mkdtempSync(path.join(tmpdir(), 'employee-timesheet-tests-'));
 

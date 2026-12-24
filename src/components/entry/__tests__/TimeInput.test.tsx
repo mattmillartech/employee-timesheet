@@ -110,7 +110,7 @@ describe('TimeInput', () => {
       expect(onCommit).toHaveBeenCalledWith('23:45');
     });
 
-    it.each(['10:00', '1230', '0:30 AM', '13:00 PM', '7:60 AM'])(
+    it.each(['10:00', '0:30 AM', '13:00 PM', '7:60 AM'])(
       'reverts invalid/ambiguous 12h input "%s" to last committed value without committing',
       (invalidInput) => {
         const onCommit = vi.fn();

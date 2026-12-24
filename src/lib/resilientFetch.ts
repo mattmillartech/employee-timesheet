@@ -103,6 +103,13 @@ export function formatFriendlyErrorMessage(
   return `The request to ${serviceName} could not be completed (HTTP ${status}).`;
 }
 
+/** Google's own reason, for errors that the friendly texts above don't explain. */
+function upstreamReason(status: number, parsed: unknown): string {
+  if (status >= 500 || [401, 403, 404, 429].includes(status)) return '';
+  const message = (parsed as { error?: { message?: unknown } } | null)?.error?.message;
+  return typeof message === 'string' && message ? ` ${message}` : '';
+}
+
 function computeBackoffDelayMs(
   attempt: number,
   retryAfterMs: number | null,
@@ -232,7 +239,7 @@ export async function resilientFetch<T>(
 
       throw new SheetsApiError(
         status,
-        formatFriendlyErrorMessage(status, serviceName, 'http'),
+        formatFriendlyErrorMessage(status, serviceName, 'http') + upstreamReason(status, parsed),
         parsed,
       );
     } catch (err) {

@@ -185,8 +185,10 @@ async function tabExists(sheetId, tabName, token, opts) {
 }
 
 async function getNumericSheetId(sheetId, tabName, token) {
-  const tabs = await getTabMap(sheetId, token);
-  const numericId = tabs.get(tabName);
+  // The stored list may be older than the tab, so a miss is checked once with Google.
+  const numericId =
+    (await getTabMap(sheetId, token)).get(tabName) ??
+    (await getTabMap(sheetId, token, { fresh: true })).get(tabName);
   if (numericId === undefined) {
     throw new SheetsError(404, `Tab not found: ${tabName}`);
   }
@@ -353,9 +355,13 @@ export async function upsertSlots(sheetId, tabName, slots, token) {
   const byKey = new Map();
   for (const s of existing) byKey.set(`${s.date}|${s.slotType}|${s.start}`, s);
 
+  // The same key twice in one request: the last one counts, as it would in two requests.
+  const wanted = new Map();
+  for (const s of slots) wanted.set(`${s.date}|${s.slotType}|${s.start}`, s);
+
   const updates = [];
   const appends = [];
-  for (const s of slots) {
+  for (const s of wanted.values()) {
     const day = s.day || dayAbbrevForISO(s.date);
     const row = [
       s.date,
@@ -402,11 +408,13 @@ export async function upsertSlots(sheetId, tabName, slots, token) {
       ),
     );
   }
-  if (writePromises.length > 0) {
-    await Promise.all(writePromises);
-  }
-
+  // Wait for both, also when one fails: the caller's lock may only open once
+  // nothing is still on its way to the sheet.
+  const results = await Promise.allSettled(writePromises);
   bustTabCache(sheetId, tabName);
+  const failed = results.find((r) => r.status === 'rejected');
+  if (failed) throw failed.reason;
+
   return {
     updated: updates.length,
     appended: appends.length,
@@ -442,8 +450,8 @@ export async function deleteSlots(sheetId, tabName, keys, token) {
   const missed = [];
   for (const k of keys) {
     const m = byKey.get(`${k.date}|${k.slotType}|${k.start}`);
-    if (m) matched.push(m);
-    else missed.push(k);
+    if (!m) missed.push(k);
+    else if (!matched.includes(m)) matched.push(m);
   }
 
   if (matched.length === 0) {
@@ -522,7 +530,7 @@ export async function createEmployee(sheetId, input, token) {
 
   const [existingRows, tabMap] = await Promise.all([
     getValues(sheetId, CONFIG_TAB, 'A:E', token),
-    getTabMap(sheetId, token),
+    getTabMap(sheetId, token, { fresh: true }),
   ]);
   const existing = readEmployees(existingRows);
   if (existing.some((e) => e.tabName === tabName)) {
@@ -544,7 +552,13 @@ export async function createEmployee(sheetId, input, token) {
         ? Math.max(...existing.map((e) => e.sortOrder)) + 1
         : 1;
 
-  // 1. addSheet for the per-employee tab.
+  // 1. The employee's tab with its header row, in one request: a tab without a
+  // header would take its first entry in row 1, which is never read as an entry.
+  const usedIds = new Set(tabMap.values());
+  let newSheetId;
+  do {
+    newSheetId = 1 + Math.floor(Math.random() * 2_000_000_000);
+  } while (usedIds.has(newSheetId));
   const addRes = await sheetsFetch(`${SHEETS_API_BASE}/${sheetId}:batchUpdate`, token, {
     method: 'POST',
     body: JSON.stringify({
@@ -552,9 +566,19 @@ export async function createEmployee(sheetId, input, token) {
         {
           addSheet: {
             properties: {
+              sheetId: newSheetId,
               title: tabName,
               gridProperties: { rowCount: 1000, columnCount: EMPLOYEE_HEADER.length },
             },
+          },
+        },
+        {
+          updateCells: {
+            start: { sheetId: newSheetId, rowIndex: 0, columnIndex: 0 },
+            rows: [
+              { values: EMPLOYEE_HEADER.map((h) => ({ userEnteredValue: { stringValue: h } })) },
+            ],
+            fields: 'userEnteredValue',
           },
         },
       ],
@@ -570,27 +594,17 @@ export async function createEmployee(sheetId, input, token) {
     setCached(callerKey(token, 'tabs', sheetId), updatedMap);
   }
 
-  // 2 & 3. Header row on the new tab + append the `_Config` row in parallel.
-  await Promise.all([
-    sheetsFetch(
-      `${SHEETS_API_BASE}/${sheetId}/values/${encodeRange(tabName, 'A1:G1')}?valueInputOption=USER_ENTERED`,
-      token,
-      {
-        method: 'PUT',
-        body: JSON.stringify({ values: [EMPLOYEE_HEADER] }),
-      },
-    ),
-    sheetsFetch(
-      `${SHEETS_API_BASE}/${sheetId}/values/${encodeRange(CONFIG_TAB, 'A:E')}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
-      token,
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          values: [[tabName, displayName, active ? 'TRUE' : 'FALSE', color, String(sortOrder)]],
-        }),
-      },
-    ),
-  ]);
+  // 2. Register the employee in `_Config`.
+  await sheetsFetch(
+    `${SHEETS_API_BASE}/${sheetId}/values/${encodeRange(CONFIG_TAB, 'A:E')}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
+    token,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        values: [[tabName, displayName, active ? 'TRUE' : 'FALSE', color, String(sortOrder)]],
+      }),
+    },
+  );
 
   bustCache(cacheKey('employees', sheetId));
   return { tabName, displayName, active, color, sortOrder };
@@ -699,7 +713,7 @@ async function renameSheetTabById(sheetId, numericSheetId, newTitle, token) {
  * Mirrors the frontend sheetsApi.ts renameEmployee.
  * Supports "repair" when tab was manually renamed outside the app.
  */
-export async function renameEmployee(sheetId, oldTabName, newTabName, newDisplayName, token) {
+export async function renameEmployee(sheetId, oldTabName, newTabName, newDisplayName, token, patch = {}) {
   const trimmedNewTab = String(newTabName ?? '').trim();
 
   if (!TAB_NAME_RE.test(trimmedNewTab)) {
@@ -766,6 +780,13 @@ export async function renameEmployee(sheetId, oldTabName, newTabName, newDisplay
     }
   }
 
+  const active = patch.active !== undefined ? Boolean(patch.active) : found.active;
+  const color = patch.color !== undefined ? String(patch.color) : found.color;
+  const sortOrder =
+    patch.sortOrder !== undefined && Number.isFinite(Number(patch.sortOrder))
+      ? Number(patch.sortOrder)
+      : found.sortOrder;
+
   // Update _Config row strictly after updateSheetProperties so a failed tab
   // rename never writes a broken tab name to _Config.
   await sheetsFetch(
@@ -777,9 +798,9 @@ export async function renameEmployee(sheetId, oldTabName, newTabName, newDisplay
         values: [[
           trimmedNewTab,
           trimmedDisplay,
-          found.active ? 'TRUE' : 'FALSE',
-          found.color,
-          String(found.sortOrder),
+          active ? 'TRUE' : 'FALSE',
+          color,
+          String(sortOrder),
         ]],
       }),
     },
@@ -793,8 +814,8 @@ export async function renameEmployee(sheetId, oldTabName, newTabName, newDisplay
   return {
     tabName: trimmedNewTab,
     displayName: trimmedDisplay,
-    active: found.active,
-    color: found.color,
-    sortOrder: found.sortOrder,
+    active,
+    color,
+    sortOrder,
   };
 }

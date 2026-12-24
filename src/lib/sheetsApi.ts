@@ -686,6 +686,17 @@ export async function readEmployeeSlots(
   return slots;
 }
 
+/** Read one row straight from the sheet, to check what it holds before writing to it. */
+export async function readEmployeeRow(
+  sheetId: string,
+  tabName: string,
+  rowIndex: number,
+  token: string,
+): Promise<Slot | null> {
+  const values = await readTab(sheetId, tabName, token, `A${rowIndex}:G${rowIndex}`);
+  return values[0] ? rowToSlot(values[0], rowIndex) : null;
+}
+
 /**
  * Load slots for multiple employees using a SINGLE batchGet request.
  * This is critical to stay under Sheets "Read requests per minute per user" quota
@@ -694,6 +705,10 @@ export async function readEmployeeSlots(
  *
  * Errors propagate directly so callers (e.g. `useSheetRunner` for 401 refresh
  * and `DashboardPage` error states) handle failures instead of rendering 0.00h.
+ *
+ * One exception: Google refuses the whole request when a single tab is gone. The
+ * other tabs are then loaded without it, and the missing one is left out of the
+ * result, so the caller can say which employee has no tab.
  */
 export async function readEmployeeSlotsBatch(
   sheetId: string,
@@ -715,7 +730,17 @@ export async function readEmployeeSlotsBatch(
   if (missing.length === 0) return result;
 
   const rangeSpecs = missing.map((tab) => `${tab}!${EMPLOYEE_RANGE}`);
-  const batchResults = await batchGetValues(sheetId, rangeSpecs, token);
+  let batchResults: Awaited<ReturnType<typeof batchGetValues>>;
+  try {
+    batchResults = await batchGetValues(sheetId, rangeSpecs, token);
+  } catch (err) {
+    if (!(err instanceof SheetsApiError) || err.status !== 400) throw err;
+    const props = await listSheetProperties(sheetId, token);
+    const titles = new Set((props.sheets ?? []).map((s) => s.properties?.title));
+    const present = tabNames.filter((tab) => titles.has(tab));
+    if (present.length === tabNames.length) throw err;
+    return readEmployeeSlotsBatch(sheetId, present, token, options);
+  }
 
   for (const { range, values } of batchResults) {
     const tab = extractTabFromRange(range);

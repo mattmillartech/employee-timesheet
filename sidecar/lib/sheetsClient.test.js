@@ -383,13 +383,11 @@ describe('Solution 2: Tab metadata cache and parallelized Sheets requests', () =
     assert.equal(metaCalls, 1, 'metadata cache must be reused');
   });
 
-  it('createEmployee runs preflight checks in parallel and post-addSheet writes in parallel (3 waves)', async () => {
+  it('createEmployee runs preflight checks in parallel and registers the employee only after the tab has its header', async () => {
     const preflightGate = createDeferred();
-    const postWriteGate = createDeferred();
+    const writes = [];
     let preflightActive = 0;
-    let postWriteActive = 0;
     let maxPreflight = 0;
-    let maxPostWrite = 0;
 
     globalThis.fetch = async (url, init) => {
       const u = String(url);
@@ -410,16 +408,20 @@ describe('Solution 2: Tab metadata cache and parallelized Sheets requests', () =
         });
       }
       if (method === 'POST' && u.includes(':batchUpdate')) {
+        const { requests } = JSON.parse(init.body);
+        const id = requests[0].addSheet.properties.sheetId;
+        assert.equal(requests[1].updateCells.start.sheetId, id);
+        assert.equal(
+          requests[1].updateCells.rows[0].values[0].userEnteredValue.stringValue,
+          'date',
+        );
+        writes.push('tab with header');
         return jsonResponse({
-          replies: [{ addSheet: { properties: { sheetId: 99, title: 'bob' } } }],
+          replies: [{ addSheet: { properties: { sheetId: 99, title: 'bob' } } }, {}],
         });
       }
-      if ((method === 'PUT' && u.includes('bob!A1%3AG1')) || (method === 'POST' && u.includes('_Config!A%3AE:append'))) {
-        postWriteActive += 1;
-        maxPostWrite = Math.max(maxPostWrite, postWriteActive);
-        if (postWriteActive === 2) postWriteGate.resolve();
-        await postWriteGate.promise;
-        postWriteActive -= 1;
+      if (method === 'POST' && u.includes('_Config!A%3AE:append')) {
+        writes.push('_Config');
         return jsonResponse({});
       }
       throw new Error(`Unexpected request: ${method} ${u}`);
@@ -438,12 +440,52 @@ describe('Solution 2: Tab metadata cache and parallelized Sheets requests', () =
       sortOrder: 1,
     });
     assert.equal(maxPreflight, 2, 'preflight _Config and metadata reads must run in parallel');
-    assert.equal(maxPostWrite, 2, 'header PUT and _Config append must run in parallel');
+    assert.deepEqual(writes, ['tab with header', '_Config']);
     assert.equal(
       _internal.readCache.get(_internal.callerKey(TOKEN, 'tabs', SHEET_ID)).value.get('bob'),
       99,
       'tabs metadata cache should include newly created tab',
     );
+  });
+
+  it('upsertSlots waits for every write before it reports a failure', async () => {
+    const appendGate = createDeferred();
+    let appendDone = false;
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const method = init?.method ?? 'GET';
+      if (method === 'GET') {
+        return jsonResponse({ values: [['date'], ['2026-01-01', 'Thu', 'work', '07:00', '15:00', '8', '']] });
+      }
+      if (u.includes('values:batchUpdate')) return jsonResponse({ error: { message: 'busy' } }, 429);
+      await appendGate.promise;
+      appendDone = true;
+      return jsonResponse({});
+    };
+    const slot = (start, end) => ({ date: '2026-01-01', slotType: 'work', start, end, hours: 1 });
+    const result = upsertSlots(SHEET_ID, 'alice', [slot('07:00', '16:00'), slot('17:00', '18:00')], TOKEN);
+    setTimeout(() => appendGate.resolve(), 20);
+    await assert.rejects(result, (err) => err.status === 429);
+    assert.equal(appendDone, true, 'the tab lock may only open once the append has settled');
+  });
+
+  it('deleteSlots deletes one row when the same key is sent twice', async () => {
+    let sent;
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if ((init?.method ?? 'GET') === 'POST') {
+        sent = JSON.parse(init.body).requests;
+        return jsonResponse({});
+      }
+      if (u.includes('fields=sheets')) {
+        return jsonResponse({ sheets: [{ properties: { sheetId: 7, title: 'alice' } }] });
+      }
+      return jsonResponse({ values: [['date'], ['2026-01-01', 'Thu', 'work', '07:00', '15:00', '8', '']] });
+    };
+    const key = { date: '2026-01-01', slotType: 'work', start: '07:00' };
+    const res = await deleteSlots(SHEET_ID, 'alice', [key, key], TOKEN);
+    assert.equal(res.deleted, 1);
+    assert.equal(sent.length, 1);
   });
 
   it('renameEmployee runs in 3 waves, preserves displayName if omitted, and supports repair mode & error paths', async () => {

@@ -6,6 +6,7 @@ import {
   type KeyboardEvent,
 } from 'react';
 import clsx from 'clsx';
+import { toast } from 'sonner';
 import {
   autoFormat4Digit,
   formatForDisplay,
@@ -63,7 +64,12 @@ export const TimeInput = forwardRef<HTMLInputElement, TimeInputProps>(function T
     }
     const normalized = normalizeTimeInput(raw, displayMode);
     if (normalized === null) {
-      // Invalid — revert display to last committed value.
+      // Invalid — revert display to last committed value, and say so.
+      if (raw.trim()) {
+        toast.error(
+          `"${raw.trim()}" isn't a time. Type ${is12h ? '7:00 AM, 3:30 pm or 1530' : '0700 or 15:30'}.`,
+        );
+      }
       setDraft(expectedDisplay);
       dirtyRef.current = false;
       return;

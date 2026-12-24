@@ -15,6 +15,7 @@ const mockAppendRows = vi.fn();
 const mockUpdateRow = vi.fn();
 const mockDeleteRow = vi.fn();
 const mockReadEmployeeSlots = vi.fn();
+const mockReadEmployeeRow = vi.fn();
 
 vi.mock('@/lib/sheetsApi', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/sheetsApi')>();
@@ -24,6 +25,7 @@ vi.mock('@/lib/sheetsApi', async (importOriginal) => {
     updateRow: (...args: unknown[]) => mockUpdateRow(...args),
     deleteRow: (...args: unknown[]) => mockDeleteRow(...args),
     readEmployeeSlots: (...args: unknown[]) => mockReadEmployeeSlots(...args),
+    readEmployeeRow: (...args: unknown[]) => mockReadEmployeeRow(...args),
   };
 });
 
@@ -55,6 +57,7 @@ vi.mock('sonner', () => ({
 }));
 
 import { EntryPage } from '../EntryPage';
+import { SheetsApiError } from '@/lib/sheetsApi';
 
 function deferred<T>(): {
   promise: Promise<T>;
@@ -80,12 +83,28 @@ function renderEntryPage(initialEntry = '/entry?date=2026-12-20'): ReturnType<ty
   );
 }
 
+/** The sheet's row, as a fresh read of that row would give it. */
+function sheetRow(rowIndex: number, start: string, end: string, date = '2026-12-20'): Slot {
+  return {
+    slotId: `${date}|work|${start}|${rowIndex}`,
+    rowIndex,
+    date,
+    day: 'Sun',
+    slotType: 'work',
+    start,
+    end,
+    hours: 2,
+    notes: '',
+  };
+}
+
 describe('EntryPage slot sync and performance', () => {
   beforeEach(() => {
     mockAppendRows.mockReset();
     mockUpdateRow.mockReset();
     mockDeleteRow.mockReset();
     mockReadEmployeeSlots.mockReset();
+    mockReadEmployeeRow.mockReset();
     mockRun.mockClear();
   });
 
@@ -174,6 +193,7 @@ describe('EntryPage slot sync and performance', () => {
     mockReadEmployeeSlots.mockResolvedValue([]);
     const appendDef = deferred<number | null>();
     mockAppendRows.mockReturnValueOnce(appendDef.promise);
+    mockReadEmployeeRow.mockResolvedValue(sheetRow(14, '07:00', '15:00'));
     mockUpdateRow.mockResolvedValue(undefined);
 
     renderEntryPage('/entry?date=2026-12-20');
@@ -247,6 +267,9 @@ describe('EntryPage slot sync and performance', () => {
     mockReadEmployeeSlots.mockResolvedValue(existingSlots);
     const delDef = deferred<void>();
     mockDeleteRow.mockReturnValueOnce(delDef.promise);
+    mockReadEmployeeRow
+      .mockResolvedValueOnce(sheetRow(2, '07:00', '11:00'))
+      .mockResolvedValueOnce(sheetRow(2, '12:00', '16:00'));
     mockUpdateRow.mockResolvedValue(undefined);
 
     renderEntryPage('/entry?date=2026-12-20');
@@ -411,12 +434,15 @@ describe('EntryPage slot sync and performance', () => {
   });
 
   it('sends an edit made during a delete to the row number the row has afterwards', async () => {
-    const row = (rowIndex: number, start: string, end: string): Slot => ({
-      slotId: `r${rowIndex}`, rowIndex, date: '2026-12-20', day: 'Sun', slotType: 'work', start, end, hours: 2, notes: '',
-    });
-    mockReadEmployeeSlots.mockResolvedValue([row(2, '07:00', '09:00'), row(3, '10:00', '12:00')]);
+    mockReadEmployeeSlots.mockResolvedValue([
+      sheetRow(2, '07:00', '09:00'),
+      sheetRow(3, '10:00', '12:00'),
+    ]);
     const deletion = deferred<void>();
     mockDeleteRow.mockReturnValueOnce(deletion.promise);
+    mockReadEmployeeRow
+      .mockResolvedValueOnce(sheetRow(2, '07:00', '09:00'))
+      .mockResolvedValue(sheetRow(2, '10:00', '12:00'));
     mockUpdateRow.mockResolvedValue(undefined);
 
     renderEntryPage('/entry?date=2026-12-20');
@@ -439,6 +465,94 @@ describe('EntryPage slot sync and performance', () => {
     expect(last[2]).toBe(2);
     expect(last[5]).toBe('A2:G2');
     expect(last[3]).toContain("'13:00");
+  });
+
+  it('writes an edit to the right row after someone else deleted a row above it', async () => {
+    let sheet: Slot[] = [sheetRow(2, '07:00', '09:00'), sheetRow(3, '10:00', '12:00')];
+    const sheetAfter = [sheetRow(2, '10:00', '12:00')];
+    mockReadEmployeeSlots.mockImplementation(async () => sheet);
+    mockReadEmployeeRow.mockResolvedValue(null); // row 3 is empty now
+    mockUpdateRow.mockResolvedValue(undefined);
+
+    renderEntryPage('/entry?date=2026-12-20');
+    await waitFor(() => expect(screen.getAllByLabelText('Work end time')).toHaveLength(2));
+    sheet = sheetAfter;
+    const end = screen.getAllByLabelText('Work end time')[1]!;
+    fireEvent.focus(end);
+    fireEvent.change(end, { target: { value: '1300' } });
+    fireEvent.blur(end);
+
+    await waitFor(() => expect(mockUpdateRow).toHaveBeenCalledTimes(1));
+    expect(mockUpdateRow.mock.calls[0]![2]).toBe(2);
+    expect(mockUpdateRow.mock.calls[0]![3]).toContain("'13:00");
+    // The entry that was deleted elsewhere is gone here too; the edited one stays in place.
+    expect(screen.getAllByLabelText('Work end time')).toEqual([end]);
+  });
+
+  it('does not write over another entry when the edited one is gone from the sheet', async () => {
+    let sheet: Slot[] = [sheetRow(2, '07:00', '09:00')];
+    const sheetAfter = [sheetRow(2, '18:00', '20:00')];
+    mockReadEmployeeSlots.mockImplementation(async () => sheet);
+    mockReadEmployeeRow.mockResolvedValue(sheetRow(2, '18:00', '20:00'));
+
+    renderEntryPage('/entry?date=2026-12-20');
+    const end = await screen.findByLabelText('Work end time');
+    sheet = sheetAfter;
+    fireEvent.focus(end);
+    fireEvent.change(end, { target: { value: '1000' } });
+    fireEvent.blur(end);
+
+    await waitFor(() =>
+      expect((screen.getByLabelText('Work start time') as HTMLInputElement).value).toBe('18:00'),
+    );
+    expect(mockUpdateRow).not.toHaveBeenCalled();
+  });
+
+  it('does not add an entry twice when its first save timed out after reaching the sheet', async () => {
+    let sheet: Slot[] = [];
+    const sheetAfter = [sheetRow(2, '07:00', '15:00')];
+    mockReadEmployeeSlots.mockImplementation(async () => sheet);
+    mockAppendRows.mockRejectedValueOnce(new SheetsApiError(504, 'timed out'));
+    mockUpdateRow.mockResolvedValue(undefined);
+
+    renderEntryPage('/entry?date=2026-12-20');
+    const start = await screen.findByLabelText('Work start time');
+    sheet = sheetAfter;
+    const end = screen.getByLabelText('Work end time');
+    fireEvent.focus(start);
+    fireEvent.change(start, { target: { value: '0700' } });
+    fireEvent.focus(end);
+    fireEvent.change(end, { target: { value: '1500' } });
+    fireEvent.blur(end);
+    const retry = await screen.findByRole('button', { name: /retry/i });
+    fireEvent.click(retry);
+
+    await waitFor(() => expect(mockUpdateRow).toHaveBeenCalledTimes(1));
+    expect(mockUpdateRow.mock.calls[0]![2]).toBe(2);
+    expect(mockAppendRows).toHaveBeenCalledTimes(1);
+    expect(screen.getAllByLabelText('Work start time')).toHaveLength(1);
+  });
+
+  it('does not delete the next entry when a delete that timed out is tried again', async () => {
+    let sheet: Slot[] = [sheetRow(2, '07:00', '09:00'), sheetRow(3, '10:00', '12:00')];
+    const sheetAfter = [sheetRow(2, '10:00', '12:00')];
+    mockReadEmployeeSlots.mockImplementation(async () => sheet);
+    mockReadEmployeeRow
+      .mockResolvedValueOnce(sheetRow(2, '07:00', '09:00'))
+      .mockResolvedValue(sheetRow(2, '10:00', '12:00'));
+    mockDeleteRow.mockRejectedValueOnce(new SheetsApiError(504, 'timed out'));
+
+    renderEntryPage('/entry?date=2026-12-20');
+    await waitFor(() => expect(screen.getAllByLabelText('Work end time')).toHaveLength(2));
+    sheet = sheetAfter;
+    fireEvent.click(screen.getAllByLabelText('Delete work slot')[0]!);
+    await waitFor(() => expect(mockDeleteRow).toHaveBeenCalledTimes(1));
+    await act(async () => { await Promise.resolve(); });
+    fireEvent.click(screen.getAllByLabelText('Delete work slot')[0]!);
+
+    await waitFor(() => expect(screen.getAllByLabelText('Work end time')).toHaveLength(1));
+    expect(mockDeleteRow).toHaveBeenCalledTimes(1);
+    expect((screen.getByLabelText('Work start time') as HTMLInputElement).value).toBe('10:00');
   });
 
   it('still saves an entry that waits in the queue when the user switches employee', async () => {
@@ -495,6 +609,7 @@ describe('EntryPage slot sync and performance', () => {
       notes: '',
     };
     mockReadEmployeeSlots.mockResolvedValue([...historicalSlots, activeSlot]);
+    mockReadEmployeeRow.mockResolvedValue(activeSlot);
     const updateDef = deferred<void>();
     mockUpdateRow.mockReturnValueOnce(updateDef.promise);
 

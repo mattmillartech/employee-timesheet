@@ -92,7 +92,11 @@ export function normalizeTimeInput(
   displayMode: DisplayMode = '24h',
 ): string | null {
   if (displayMode === '12h') {
-    return parse12HourTime(raw);
+    // Four digits are always 24-hour time ("0700", "1500"), as the entry page says.
+    // "7:00" stays refused: it could be morning or evening.
+    const digits = raw.trim();
+    const fourDigits = /^\d{4}$/.test(digits) ? autoFormat4Digit(digits) : '';
+    return isValidHHMM(fourDigits) ? fourDigits : parse12HourTime(raw);
   }
   const trimmed = raw.trim();
   const autoFormatted = autoFormat4Digit(trimmed);

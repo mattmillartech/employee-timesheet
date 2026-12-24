@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type JSX } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
 import { RefreshCw, FileSpreadsheet } from 'lucide-react';
@@ -28,6 +28,8 @@ export function DashboardPage(): JSX.Element {
   const [hasLoaded, setHasLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [withoutTab, setWithoutTab] = useState<string[]>([]);
+  const latestLoadRef = useRef(0);
   const [syncing, setSyncing] = useState(false);
 
   const employeesToLoad = useMemo(
@@ -40,9 +42,14 @@ export function DashboardPage(): JSX.Element {
 
   const loadSlots = useCallback(
     async (options?: { bypassCache?: boolean }): Promise<void> => {
-      if (!sheetId) return;
+      if (!sheetId || status !== 'ready') return;
+      latestLoadRef.current += 1;
+      const thisLoad = latestLoadRef.current;
+      const isLatest = (): boolean => latestLoadRef.current === thisLoad;
       if (employeesToLoad.length === 0) {
         setSlotsByEmployee(new Map());
+        setWithoutTab([]);
+        setLoading(false);
         setLoadError(null);
         setHasLoaded(true);
         return;
@@ -61,16 +68,25 @@ export function DashboardPage(): JSX.Element {
             { bypassCache: options?.bypassCache },
           ),
         );
+        if (!isLatest()) return;
         setSlotsByEmployee(map);
+        setWithoutTab(employeesToLoad.filter((e) => !map.has(e.tabName)).map((e) => e.displayName));
         setHasLoaded(true);
       } catch (err) {
-        setLoadError(err instanceof Error ? err.message : String(err));
+        if (isLatest()) setLoadError(err instanceof Error ? err.message : String(err));
       } finally {
-        setLoading(false);
+        if (isLatest()) setLoading(false);
       }
     },
-    [employeesToLoad, run, sheetId],
+    [employeesToLoad, run, sheetId, status],
   );
+
+  // Another sheet: its hours have not been loaded yet, so show no totals.
+  useEffect(() => {
+    setHasLoaded(false);
+    setSlotsByEmployee(new Map());
+    setWithoutTab([]);
+  }, [sheetId]);
 
   useEffect(() => {
     void loadSlots();
@@ -163,6 +179,12 @@ export function DashboardPage(): JSX.Element {
           </button>
         </div>
       </header>
+
+      {withoutTab.length > 0 && (
+        <p role="alert" className="rounded-md border border-danger/40 bg-danger/10 p-3 text-sm">
+          The Google Sheet has no tab for {withoutTab.join(', ')}, so those hours are missing here.
+        </p>
+      )}
 
       <DashboardFilters
         employees={activeEmployees}

@@ -40,8 +40,7 @@ describe('timeUtils', () => {
       '7:00',
       '10:00',
       '12:30',
-      '0700',
-      '1230',
+      '2460',
       '0:30 AM',
       '00:30 AM',
       '13:00 PM',
@@ -56,6 +55,14 @@ describe('timeUtils', () => {
     ])('rejects invalid or ambiguous 12h input "%s"', (input) => {
       expect(parse12HourTime(input)).toBeNull();
       expect(normalizeTimeInput(input, '12h')).toBeNull();
+    });
+
+    it.each([
+      ['0700', '07:00'],
+      ['1230', '12:30'],
+      ['1500', '15:00'],
+    ])('reads four digits "%s" as 24-hour time in 12h mode', (input, expected) => {
+      expect(normalizeTimeInput(input, '12h')).toBe(expected);
     });
 
     it('round-trips formatted 12h display strings back to exact 24h values', () => {

@@ -257,9 +257,11 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
         // will refresh in response to a real click and Drive prefs will
         // catch up on the next load.
         let prefsResult: Awaited<ReturnType<typeof readAppPrefs>> = null;
+        let prefsError: unknown = null;
         try {
           prefsResult = await run((t) => readAppPrefs(t));
         } catch (err) {
+          prefsError = err;
           console.warn('[sheet-context] readAppPrefs failed; using local fallback', err);
         }
         if (cancelled) return;
@@ -288,20 +290,25 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
           if (cancelled) return;
           setSheetIdState(fallback);
           if (email) persistSheetIdForUser(email, fallback);
-          // Best-effort persist to Drive — don't block the user on this.
-          try {
-            const fileId = await run((t) =>
-              writeAppPrefs(t, { sheetId: fallback }, prefsFileIdRef.current ?? undefined),
-            );
-            if (!cancelled) prefsFileIdRef.current = fileId;
-          } catch (err) {
-            console.warn('[sheet-context] initial writeAppPrefs failed', err);
+          // Best-effort persist to Drive — don't block the user on this. Not when the
+          // saved choice couldn't be read: this browser's copy may be out of date.
+          if (prefsError === null) {
+            try {
+              const fileId = await run((t) =>
+                writeAppPrefs(t, { sheetId: fallback }, prefsFileIdRef.current ?? undefined),
+              );
+              if (!cancelled) prefsFileIdRef.current = fileId;
+            } catch (err) {
+              console.warn('[sheet-context] initial writeAppPrefs failed', err);
+            }
           }
           if (!cancelled) await loadAllFor(fallback);
           return;
         }
 
         if (!email) return;
+        // Without the saved choice, picking or creating a sheet could hide the right one.
+        if (prefsError !== null) throw prefsError;
 
         // (3) Drive search for app-created sheets.
         setStatus('provisioning');

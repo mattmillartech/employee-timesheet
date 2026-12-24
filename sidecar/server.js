@@ -217,7 +217,7 @@ app.patch('/api/employees/:tabName', async (req, res) => {
     const updated = await withMutex(`${sheetId}:_Config`, async () => {
       if (patch.tabName && patch.tabName !== tabName) {
         // rename path — if displayName not supplied in this patch, renameEmployee preserves existing
-        return renameEmployee(sheetId, tabName, patch.tabName, patch.displayName, req.accessToken);
+        return renameEmployee(sheetId, tabName, patch.tabName, patch.displayName, req.accessToken, patch);
       }
       // fall back to regular update (displayName is also accepted here for non-rename edits)
       return updateEmployee(sheetId, tabName, patch, req.accessToken);
