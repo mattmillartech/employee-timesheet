@@ -1,6 +1,6 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
-import { BrowserRouter } from 'react-router-dom';
+import { BrowserRouter } from 'react-router';
 import { App } from './App';
 import { AuthProvider } from './contexts/AuthContext';
 import { SheetProvider } from './contexts/SheetContext';
@@ -11,12 +11,7 @@ if (!rootEl) throw new Error('Root element #root not found in index.html');
 
 ReactDOM.createRoot(rootEl).render(
   <React.StrictMode>
-    <BrowserRouter
-      future={{
-        v7_startTransition: true,
-        v7_relativeSplatPath: true,
-      }}
-    >
+    <BrowserRouter>
       <AuthProvider>
         <SheetProvider>
           <App />

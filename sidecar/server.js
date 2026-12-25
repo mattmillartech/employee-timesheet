@@ -33,6 +33,12 @@ const PORT = Number(process.env.SIDECAR_PORT ?? 3001);
 
 app.disable('x-powered-by');
 app.use(express.json({ limit: '256kb' }));
+// Express 5 leaves `req.body` undefined when no JSON body was sent. Keep it an
+// object, so the 400 answers go on naming what is missing.
+app.use((req, _res, next) => {
+  req.body ??= {};
+  next();
+});
 
 // Minimal request log — method + path only, never bodies.
 app.use((req, _res, next) => {
@@ -351,7 +357,10 @@ export { app };
 const isMain =
   process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  app.listen(PORT, '127.0.0.1', () => {
+  app.listen(PORT, '127.0.0.1', (err) => {
+    // Express 5 hands a failed listen (port taken) to this callback instead of
+    // throwing. Throw, so supervisord sees the exit and starts it again.
+    if (err) throw err;
     console.log(`[sidecar] listening on 127.0.0.1:${PORT} — OAuth bearer auth`);
   });
 }

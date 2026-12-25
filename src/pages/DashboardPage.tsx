@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router';
 import { toast } from 'sonner';
 import { RefreshCw, FileSpreadsheet } from 'lucide-react';
 import { useSheet } from '@/contexts/SheetContext';
