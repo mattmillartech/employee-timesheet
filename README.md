@@ -39,13 +39,13 @@ hours programmatically. Deployed via Docker + Nginx behind Portainer on a VPS.
 
 ## Stack
 
-- React 18, TypeScript (strict, `noUncheckedIndexedAccess`), Vite 5,
+- React 19, TypeScript (strict, `noUncheckedIndexedAccess`), Vite 8,
   Tailwind v4 (CSS-first via `@tailwindcss/vite`), date-fns, dnd-kit,
   lucide-react, sonner, self-hosted Geist + Geist Mono variable
   fonts via `@fontsource-variable`.
-- Sidecar: Express 4 ESM, `google-auth-library`, `googleapis`,
+- Sidecar: Express 5 ESM, `google-auth-library`, `googleapis`,
   `async-mutex`, `zod`.
-- Container: multi-stage Dockerfile (`node:22-alpine` build →
+- Container: multi-stage Dockerfile (`node:26-alpine` build →
   `nginx:alpine + nodejs + supervisor + tini`), supervisord runs nginx +
   the sidecar together.
 

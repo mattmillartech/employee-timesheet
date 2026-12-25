@@ -1,5 +1,5 @@
 import type { JSX } from 'react';
-import { NavLink } from 'react-router-dom';
+import { NavLink } from 'react-router';
 import { LogOut } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
 

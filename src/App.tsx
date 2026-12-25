@@ -1,5 +1,5 @@
 import { lazy, Suspense, type JSX } from 'react';
-import { Routes, Route, Navigate } from 'react-router-dom';
+import { Routes, Route, Navigate } from 'react-router';
 import { Toaster } from 'sonner';
 import { useAuth } from './contexts/AuthContext';
 import { AppShell } from './components/layout/AppShell';

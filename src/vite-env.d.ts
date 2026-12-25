@@ -1,17 +1,13 @@
 /// <reference types="vite/client" />
 
-interface ImportMetaEnv {
-  readonly VITE_GOOGLE_CLIENT_ID: string;
-  readonly VITE_ALLOWED_GOOGLE_EMAIL: string;
-  readonly VITE_SHEET_ID: string;
-}
-
-interface ImportMeta {
-  readonly env: ImportMetaEnv;
-}
-
-// Google Identity Services — minimal types we actually use.
 declare global {
+  interface ImportMetaEnv {
+    readonly VITE_GOOGLE_CLIENT_ID: string;
+    readonly VITE_ALLOWED_GOOGLE_EMAIL: string;
+    readonly VITE_SHEET_ID: string;
+  }
+
+  // Google Identity Services — minimal types we actually use.
   interface Window {
     google?: {
       accounts: {

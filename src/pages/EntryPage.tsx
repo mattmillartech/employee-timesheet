@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, type JSX } from 'react';
 import { toast } from 'sonner';
 import { ChevronLeft, ChevronRight, Calendar } from 'lucide-react';
-import { useSearchParams } from 'react-router-dom';
+import { useSearchParams } from 'react-router';
 import { useSheet } from '@/contexts/SheetContext';
 import { useSheetRunner } from '@/hooks/useSheetData';
 import { useWeekNav } from '@/hooks/useWeekNav';
@@ -383,7 +383,7 @@ export function EntryPage(): JSX.Element {
   useEffect(() => {
     const handler = (e: KeyboardEvent): void => {
       if (!e.altKey || e.ctrlKey || e.metaKey) return;
-      let direction: 'prev-day' | 'next-day' | 'prev-week' | 'next-week' | null = null;
+      let direction: 'prev-day' | 'next-day' | 'prev-week' | 'next-week';
       switch (e.key) {
         case 'ArrowLeft':
         case 'ArrowUp':
