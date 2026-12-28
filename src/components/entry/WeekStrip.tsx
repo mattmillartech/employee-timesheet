@@ -39,9 +39,10 @@ export function WeekStrip({
     >
       {days.map((d, i) => {
         const iso = toISODate(d);
-        const total = (slotsByDate.get(iso) ?? []).reduce((sum, s) => sum + s.hours, 0);
+        const daySlots = slotsByDate.get(iso) ?? [];
+        const total = daySlots.reduce((sum, s) => sum + s.hours, 0);
         const isSelected = iso === selectedDate;
-        const hasEntries = total !== 0;
+        const hasEntries = total !== 0 || daySlots.some((s) => s.rowIndex !== undefined);
         return (
           <button
             key={iso}

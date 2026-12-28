@@ -17,8 +17,15 @@ import {
   slotToRowDerived,
   updateRow,
 } from '@/lib/sheetsApi';
-import { dayAbbrev, formatWeekRange, parseISODate, toISODate } from '@/lib/dateUtils';
-import { calculateHours, formatHours, isValidHHMM } from '@/lib/timeUtils';
+import {
+  addDays,
+  dayAbbrev,
+  formatWeekRange,
+  parseISODate,
+  sundayOf,
+  toISODate,
+} from '@/lib/dateUtils';
+import { calculateHours, formatHours, isValidHHMM, isZeroDurationSlot } from '@/lib/timeUtils';
 import { EMPLOYEE_RANGE } from '@/lib/constants';
 import { tabQueueKey, TabWriteQueue } from '@/lib/tabWriteQueue';
 import { joinEdit, mergeSlots, sameEntry, slotKey } from '@/lib/slotMerge';
@@ -355,7 +362,11 @@ export function EntryPage(): JSX.Element {
   // The pending-focus effect consumes this after the DOM settles.
   const queueFocusOnDay = useCallback(
     (iso: string): void => {
-      const dayList = slotsByDate.get(iso) ?? [];
+      const dayList =
+        slotsByDate.get(iso) ??
+        (listsRef.current.get(listOnScreenRef.current) ?? [])
+          .filter((s) => s.date === iso)
+          .sort((a, b) => (a.start || '').localeCompare(b.start || ''));
       const incomplete = dayList.find((s) => !isValidHHMM(s.start) || !isValidHHMM(s.end));
       if (incomplete) {
         pendingFocusRef.current = {
@@ -409,13 +420,16 @@ export function EntryPage(): JSX.Element {
         const idx = days.indexOf(week.selectedDate);
         if (idx < 0) return;
         const nextIdx = direction === 'next-day' ? idx + 1 : idx - 1;
-        if (nextIdx < 0) {
-          // Wrap into the previous week's Saturday.
-          week.gotoPrevWeek();
-          return;
-        }
-        if (nextIdx > 6) {
-          week.gotoNextWeek();
+        if (nextIdx < 0 || nextIdx > 6) {
+          // Wrap into the previous week's Saturday or next week's Sunday.
+          const current = parseISODate(week.selectedDate);
+          if (!current) return;
+          const targetDate = addDays(current, nextIdx < 0 ? -1 : 1);
+          const targetISO = toISODate(targetDate);
+          // Skip smart-default override for this explicit cross-week wrap.
+          smartDefaultAppliedRef.current = `${selectedTabRef.current}:${toISODate(sundayOf(targetDate))}`;
+          week.gotoDate(targetISO);
+          queueFocusOnDay(targetISO);
           return;
         }
         const target = days[nextIdx];
@@ -544,7 +558,8 @@ export function EntryPage(): JSX.Element {
       // non-padded time (e.g. "0:00", "2:15", "9:30") becomes un-fixable from
       // the UI: you can't repair End while Start is invalid, and vice versa.
       const canWrite = (s: Slot): boolean =>
-        s.rowIndex !== undefined || (isValidHHMM(s.start) && isValidHHMM(s.end));
+        s.rowIndex !== undefined ||
+        (isValidHHMM(s.start) && isValidHHMM(s.end) && !isZeroDurationSlot(s.start, s.end));
 
       const asked = findSlot(list, slotId);
       if (!asked || !canWrite(asked)) return;
@@ -822,13 +837,24 @@ export function EntryPage(): JSX.Element {
       >
         <div className="font-medium text-fg mb-2">Keyboard shortcuts</div>
         <ul className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1.5 text-muted">
-          <li>
-            <Kbd>0700</Kbd>
-            <span className="ml-2">
-              Type 4 digits — auto-formats to <span className="font-mono">07:00</span> and
-              hops to the End field
-            </span>
-          </li>
+          {settings.displayMode === '12h' ? (
+            <li>
+              <Kbd>7:00 AM</Kbd>
+              <span className="ml-2">
+                Type 12-hour times (e.g. <span className="font-mono">330pm</span>) or 4 digits (
+                <span className="font-mono">0700</span>), then <Kbd>Enter</Kbd> or <Kbd>Tab</Kbd> to
+                commit and advance
+              </span>
+            </li>
+          ) : (
+            <li>
+              <Kbd>0700</Kbd>
+              <span className="ml-2">
+                Type 4 digits — auto-formats to <span className="font-mono">07:00</span> and
+                hops to the End field
+              </span>
+            </li>
+          )}
           <li>
             <Kbd>Tab</Kbd>
             <span className="ml-2">Start → End within the same slot</span>
