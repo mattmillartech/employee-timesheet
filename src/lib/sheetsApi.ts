@@ -1011,17 +1011,42 @@ export async function initOrRebuildDashboardTab(
     .filter((e) => e.active)
     .sort((a, b) => a.sortOrder - b.sortOrder);
 
-  // --- Phase 1: ensure Dashboard (index 0, visible) and _AllSlots (hidden)
-  //              exist and are cleared of any prior content / pivots.
-  let props = await listSheetProperties(sheetId, token);
-  let dashboardSheetId = props.sheets?.find((s) => s.properties?.title === DASHBOARD_TAB_NAME)?.properties?.sheetId;
-  let allSlotsSheetId = props.sheets?.find((s) => s.properties?.title === ALL_SLOTS_TAB_NAME)?.properties?.sheetId;
+  const props = await listSheetProperties(sheetId, token);
+  const usedIds = new Set<number>();
+  for (const s of props.sheets ?? []) {
+    if (s.properties?.sheetId !== undefined) {
+      usedIds.add(s.properties.sheetId);
+    }
+  }
+  const pickUnusedSheetId = (): number => {
+    let candidate: number;
+    do {
+      candidate = 1 + Math.floor(Math.random() * 2_000_000_000);
+    } while (usedIds.has(candidate));
+    usedIds.add(candidate);
+    return candidate;
+  };
 
-  const phase1: unknown[] = [];
-  if (dashboardSheetId === undefined) {
-    phase1.push({
+  const existingDashboardSheetId = props.sheets?.find(
+    (s) => s.properties?.title === DASHBOARD_TAB_NAME,
+  )?.properties?.sheetId;
+  const existingAllSlotsSheetId = props.sheets?.find(
+    (s) => s.properties?.title === ALL_SLOTS_TAB_NAME,
+  )?.properties?.sheetId;
+
+  const addedDashboard = existingDashboardSheetId === undefined;
+  const addedAllSlots = existingAllSlotsSheetId === undefined;
+  const dashboardSheetId = existingDashboardSheetId ?? pickUnusedSheetId();
+  const allSlotsSheetId = existingAllSlotsSheetId ?? pickUnusedSheetId();
+
+  // Build one atomic batchUpdate: ensure/clear tabs, write header/instructions
+  // and stacking formula, then create the pivot table on Dashboard!A8.
+  const requests: unknown[] = [];
+  if (addedDashboard) {
+    requests.push({
       addSheet: {
         properties: {
+          sheetId: dashboardSheetId,
           title: DASHBOARD_TAB_NAME,
           index: 0,
           gridProperties: { rowCount: 200, columnCount: 20, frozenRowCount: 6 },
@@ -1029,23 +1054,24 @@ export async function initOrRebuildDashboardTab(
       },
     });
   } else {
-    phase1.push({
+    requests.push({
       updateSheetProperties: {
         properties: { sheetId: dashboardSheetId, index: 0, hidden: false },
         fields: 'index,hidden',
       },
     });
-    phase1.push({
+    requests.push({
       updateCells: {
         range: { sheetId: dashboardSheetId },
         fields: 'userEnteredValue,userEnteredFormat,pivotTable',
       },
     });
   }
-  if (allSlotsSheetId === undefined) {
-    phase1.push({
+  if (addedAllSlots) {
+    requests.push({
       addSheet: {
         properties: {
+          sheetId: allSlotsSheetId,
           title: ALL_SLOTS_TAB_NAME,
           hidden: true,
           gridProperties: { rowCount: 5000, columnCount: 10 },
@@ -1053,13 +1079,13 @@ export async function initOrRebuildDashboardTab(
       },
     });
   } else {
-    phase1.push({
+    requests.push({
       updateSheetProperties: {
         properties: { sheetId: allSlotsSheetId, hidden: true },
         fields: 'hidden',
       },
     });
-    phase1.push({
+    requests.push({
       updateCells: {
         range: { sheetId: allSlotsSheetId },
         fields: 'userEnteredValue,userEnteredFormat',
@@ -1067,68 +1093,87 @@ export async function initOrRebuildDashboardTab(
     });
   }
 
-  if (phase1.length > 0) {
-    const res = await sheetsFetch<{
-      replies?: Array<{ addSheet?: { properties?: { title?: string; sheetId?: number } } }>;
-    }>(`${SHEETS_API_BASE}/${sheetId}:batchUpdate`, token, {
-      method: 'POST',
-      body: JSON.stringify({ requests: phase1 }),
-    });
-    for (const r of res.replies ?? []) {
-      const p = r.addSheet?.properties;
-      if (p?.title === DASHBOARD_TAB_NAME && p.sheetId !== undefined) dashboardSheetId = p.sheetId;
-      if (p?.title === ALL_SLOTS_TAB_NAME && p.sheetId !== undefined) allSlotsSheetId = p.sheetId;
-    }
-    invalidateSheetIdCache(sheetId);
-  }
+  requests.push({
+    updateCells: {
+      start: { sheetId: dashboardSheetId, rowIndex: 0, columnIndex: 0 },
+      rows: [
+        { values: [{ userEnteredValue: { stringValue: 'Employee Timesheet — Dashboard' } }] },
+        {},
+        {
+          values: [
+            {
+              userEnteredValue: {
+                stringValue: '↓ The pivot table below starts at row 8. To reconfigure it:',
+              },
+            },
+          ],
+        },
+        {
+          values: [
+            {
+              userEnteredValue: {
+                stringValue: '   1. Hover the cursor over the pivot table.',
+              },
+            },
+          ],
+        },
+        {
+          values: [
+            {
+              userEnteredValue: {
+                stringValue: '   2. Click the "Edit" button that appears (top-right of the pivot).',
+              },
+            },
+          ],
+        },
+        {
+          values: [
+            {
+              userEnteredValue: {
+                stringValue:
+                  '   3. Use the editor panel to filter by employee, change the Date grouping (Day / Week / Month / Year / Day-of-Week), or add SlotType as a filter.',
+              },
+            },
+          ],
+        },
+      ],
+      fields: 'userEnteredValue',
+    },
+  });
 
-  // We need both IDs from here on out.
-  if (dashboardSheetId === undefined || allSlotsSheetId === undefined) {
-    props = await listSheetProperties(sheetId, token);
-    dashboardSheetId = props.sheets?.find((s) => s.properties?.title === DASHBOARD_TAB_NAME)?.properties?.sheetId;
-    allSlotsSheetId = props.sheets?.find((s) => s.properties?.title === ALL_SLOTS_TAB_NAME)?.properties?.sheetId;
-  }
-  if (dashboardSheetId === undefined || allSlotsSheetId === undefined) {
-    throw new SheetsApiError(500, 'Failed to resolve Dashboard / _AllSlots sheet IDs');
-  }
-
-  // --- Phase 2: write cell values via values.batchUpdate (header rows,
-  //              intro copy, stacking formula). Pivot creation happens in
-  //              phase 3 via spreadsheets.batchUpdate because it needs the
-  //              richer UpdateCellsRequest shape.
-  const dashboardHeader: string[][] = [
-    ['Employee Timesheet — Dashboard'],
-    [],
-    ['↓ The pivot table below starts at row 8. To reconfigure it:'],
-    [
-      '   1. Hover the cursor over the pivot table.',
-    ],
-    [
-      '   2. Click the "Edit" button that appears (top-right of the pivot).',
-    ],
-    [
-      '   3. Use the editor panel to filter by employee, change the Date grouping (Day / Week / Month / Year / Day-of-Week), or add SlotType as a filter.',
-    ],
-  ];
+  requests.push({
+    updateCells: {
+      start: { sheetId: allSlotsSheetId, rowIndex: 0, columnIndex: 0 },
+      rows: [
+        {
+          values: ALL_SLOTS_HEADERS.map((h) => ({
+            userEnteredValue: { stringValue: h },
+          })),
+        },
+      ],
+      fields: 'userEnteredValue',
+    },
+  });
 
   const allSlotsRows = buildAllSlotsSheetValues(active);
+  if (allSlotsRows) {
+    requests.push({
+      updateCells: {
+        start: { sheetId: allSlotsSheetId, rowIndex: 1, columnIndex: 0 },
+        rows: [
+          {
+            values: [{ userEnteredValue: { formulaValue: allSlotsRows } }],
+          },
+        ],
+        fields: 'userEnteredValue',
+      },
+    });
+  }
 
-  await batchUpdateValues(
-    sheetId,
-    [
-      { range: `${DASHBOARD_TAB_NAME}!A1:A6`, values: dashboardHeader },
-      { range: `${ALL_SLOTS_TAB_NAME}!A1:H1`, values: [[...ALL_SLOTS_HEADERS]] },
-      ...(allSlotsRows
-        ? [{ range: `${ALL_SLOTS_TAB_NAME}!A2:A2`, values: [[allSlotsRows]] as string[][] }]
-        : []),
-    ],
-    token,
-  );
-
-  // --- Phase 3: drop a pivot table onto Dashboard!A8 sourcing from _AllSlots.
-  //              Default view: rows = Employee + Date(grouped by week),
-  //              values = SUM(Hours), columns = (none), filters = (none).
-  //              User can reconfigure in-place via the pivot editor.
+  // Drop a pivot table onto Dashboard!A8 sourcing from _AllSlots.
+  // Default view: rows = Employee + Date(grouped by day),
+  // values = SUM(Hours), columns = (none), filters = (none).
+  // User can reconfigure in-place via the pivot editor.
   const pivotRequest = {
     updateCells: {
       rows: [
@@ -1183,11 +1228,22 @@ export async function initOrRebuildDashboardTab(
       fields: 'pivotTable',
     },
   };
+  requests.push(pivotRequest);
 
   await sheetsFetch(`${SHEETS_API_BASE}/${sheetId}:batchUpdate`, token, {
     method: 'POST',
-    body: JSON.stringify({ requests: [pivotRequest] }),
+    body: JSON.stringify({ requests }),
   });
+
+  if (addedDashboard || addedAllSlots) {
+    const cached = sheetIdCache.get(sheetId);
+    if (cached) {
+      if (addedDashboard) cached.set(DASHBOARD_TAB_NAME, dashboardSheetId);
+      if (addedAllSlots) cached.set(ALL_SLOTS_TAB_NAME, allSlotsSheetId);
+    } else {
+      invalidateSheetIdCache(sheetId);
+    }
+  }
 }
 
 const ALL_SLOTS_HEADERS = [
