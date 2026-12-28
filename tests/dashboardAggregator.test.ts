@@ -105,6 +105,7 @@ describe('dashboardAggregator.aggregate', () => {
         totalHours: 8,
         breakHours: 0.5,
         hasBreak: true,
+        hasEntries: true,
       });
       // Tuesday (index 2): empty work times -> null, zero break -> hasBreak false
       assert.deepEqual(aliceRow.cells[2], {
@@ -114,6 +115,7 @@ describe('dashboardAggregator.aggregate', () => {
         totalHours: 3,
         breakHours: 0,
         hasBreak: false,
+        hasEntries: true,
       });
       // Wednesday (index 3): break times ignored for earliestStart/latestEnd
       assert.deepEqual(aliceRow.cells[3], {
@@ -123,15 +125,96 @@ describe('dashboardAggregator.aggregate', () => {
         totalHours: 5.75,
         breakHours: 0.25,
         hasBreak: true,
+        hasEntries: true,
       });
       assert.equal(aliceRow.rowTotal, 16.75);
 
       const bobRow = view.rows[1]!;
       assert.equal(bobRow.rowTotal, 0);
-      assert.equal(bobRow.cells.every((c) => c.totalHours === 0 && !c.hasBreak), true);
+      assert.equal(
+        bobRow.cells.every((c) => c.totalHours === 0 && !c.hasBreak && !c.hasEntries),
+        true,
+      );
 
       assert.deepEqual(view.columnTotals, [0, 8, 3, 5.75, 0, 0, 0]);
       assert.equal(view.grandTotal, 16.75);
+    });
+
+    it('orders overnight shift end times after daytime shifts regardless of slot order', () => {
+      const empA = makeEmployee({ tabName: 'alice', displayName: 'Alice', sortOrder: 1 });
+      const empB = makeEmployee({ tabName: 'bob', displayName: 'Bob', sortOrder: 2 });
+
+      const slotsByEmployee = new Map<string, Slot[]>([
+        [
+          'alice',
+          [
+            makeSlot({ date: '2025-04-14', hours: 3, start: '09:00', end: '12:00' }),
+            makeSlot({ date: '2025-04-14', hours: 8, start: '22:00', end: '06:00' }),
+          ],
+        ],
+        [
+          'bob',
+          [
+            // Reverse slot order: overnight shift first, daytime shift second
+            makeSlot({ date: '2025-04-14', hours: 8, start: '22:00', end: '06:00' }),
+            makeSlot({ date: '2025-04-14', hours: 3, start: '09:00', end: '12:00' }),
+          ],
+        ],
+      ]);
+
+      const view = aggregate({
+        employees: [empA, empB],
+        slotsByEmployee,
+        range: 'week',
+        anchor: new Date(2025, 3, 15),
+        scope: { kind: 'all' },
+      });
+
+      assert.equal(view.kind, 'week');
+      const aliceMon = view.rows[0]!.cells[1]!;
+      assert.equal(aliceMon.earliestStart, '09:00');
+      assert.equal(aliceMon.latestEnd, '06:00');
+      assert.equal(aliceMon.totalHours, 11);
+      assert.equal(aliceMon.hasEntries, true);
+
+      const bobMon = view.rows[1]!.cells[1]!;
+      assert.equal(bobMon.earliestStart, '09:00');
+      assert.equal(bobMon.latestEnd, '06:00');
+      assert.equal(bobMon.totalHours, 11);
+      assert.equal(bobMon.hasEntries, true);
+    });
+
+    it('sets hasEntries true on zero-net-hour days where break equals work', () => {
+      const emp = makeEmployee({ tabName: 'alice', displayName: 'Alice', sortOrder: 1 });
+      const slotsByEmployee = new Map<string, Slot[]>([
+        [
+          'alice',
+          [
+            makeSlot({ date: '2025-04-14', slotType: 'work', hours: 1, start: '09:00', end: '10:00' }),
+            makeSlot({ date: '2025-04-14', slotType: 'break', hours: -1, start: '09:00', end: '10:00' }),
+          ],
+        ],
+      ]);
+
+      const view = aggregate({
+        employees: [emp],
+        slotsByEmployee,
+        range: 'week',
+        anchor: new Date(2025, 3, 15),
+        scope: { kind: 'all' },
+      });
+
+      assert.equal(view.kind, 'week');
+      assert.deepEqual(view.rows[0]!.cells[1], {
+        date: '2025-04-14',
+        earliestStart: '09:00',
+        latestEnd: '10:00',
+        totalHours: 0,
+        breakHours: 1,
+        hasBreak: true,
+        hasEntries: true,
+      });
+      assert.equal(view.rows[0]!.cells[0]!.hasEntries, false);
     });
 
     it('supports single-employee scope and missing slotsByEmployee entry', () => {

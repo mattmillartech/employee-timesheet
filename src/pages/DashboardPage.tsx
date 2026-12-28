@@ -13,7 +13,15 @@ import {
   initOrRebuildDashboardTab,
   readEmployeeSlotsBatch,
 } from '@/lib/sheetsApi';
-import { nowInTimezone, shiftRange } from '@/lib/dateUtils';
+import {
+  format,
+  formatWeekRange,
+  nowInTimezone,
+  shiftRange,
+  startOfMonth,
+  startOfYear,
+  sundayOf,
+} from '@/lib/dateUtils';
 import type { DashboardScope, RangeKind, Slot } from '@/types';
 
 export function DashboardPage(): JSX.Element {
@@ -125,6 +133,28 @@ export function DashboardPage(): JSX.Element {
     navigate(`/entry?employee=${encodeURIComponent(tabName)}&date=${encodeURIComponent(dateISO)}`);
   };
 
+  const scopeLabel =
+    scope.kind === 'all'
+      ? 'All employees'
+      : (employees.find((e) => e.tabName === scope.tabName)?.displayName ?? scope.tabName);
+
+  const periodLabel = (() => {
+    switch (range) {
+      case 'week':
+        return `Week of ${formatWeekRange(sundayOf(anchor))}`;
+      case 'month':
+        return format(startOfMonth(anchor), 'MMMM yyyy');
+      case 'year':
+        return String(startOfYear(anchor).getFullYear());
+      case 'all':
+        return 'All Time';
+      default: {
+        const _exhaustive: never = range;
+        return String(_exhaustive);
+      }
+    }
+  })();
+
   if (status === 'loading') {
     return (
       <section className="p-6">
@@ -197,6 +227,19 @@ export function DashboardPage(): JSX.Element {
         onAnchorChange={setAnchor}
         onShiftAnchor={handleShiftAnchor}
       />
+
+      <div className="hidden print:block border-b border-border pb-2 text-sm">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <div>
+            <span className="font-semibold">Scope:</span> {scopeLabel}
+            <span className="mx-2 text-muted">·</span>
+            <span className="font-semibold">Period:</span> {periodLabel}
+          </div>
+          <div className="text-xs text-muted">
+            Printed {format(new Date(), 'MMM d, yyyy h:mm a')}
+          </div>
+        </div>
+      </div>
 
       {activeEmployees.length === 0 ? (
         <div className="rounded-md border border-border bg-surface p-4 text-sm">
