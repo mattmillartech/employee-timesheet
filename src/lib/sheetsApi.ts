@@ -18,6 +18,7 @@ import type { AppSettings, DisplayMode, Employee, GoogleUserInfo, RawRow, Slot, 
 import { dayAbbrev, parseISODate, toISODate } from './dateUtils';
 import { calculateHours, isValidHHMM, normalizeStoredTime } from './timeUtils';
 import { resilientFetch, SheetsApiError } from './resilientFetch';
+import { asSheetText, encodeRange, TAB_NAME_RE } from '../../shared/sheetsSchema.mjs';
 
 export { SheetsApiError };
 
@@ -104,22 +105,7 @@ async function sheetsFetch<T>(
   token: string,
   init?: RequestInit,
 ): Promise<T> {
-  return resilientFetch<T>(
-    url,
-    token,
-    {
-      ...init,
-      headers: {
-        'Content-Type': 'application/json',
-        ...(init?.headers ?? {}),
-      },
-    },
-    { serviceName: 'Google Sheets' },
-  );
-}
-
-function encodeRange(tab: string, range: string): string {
-  return encodeURIComponent(`${tab}!${range}`);
+  return resilientFetch<T>(url, token, init, { serviceName: 'Google Sheets' });
 }
 
 // ============================================================
@@ -510,8 +496,6 @@ async function renameSheetTab(
   invalidateSheetIdCache(sheetId);
 }
 
-const TAB_NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
-
 /**
  * Rename an employee (or just update their displayName).
  *
@@ -798,20 +782,6 @@ function rowToSlot(row: RawRow, rowIndex: number): Slot | null {
     hours,
     notes: notes ?? '',
   };
-}
-
-/**
- * Force Sheets to store the value as text via the apostrophe prefix instead
- * of parsing it as a time-of-day serial. We use `valueInputOption=USER_ENTERED`
- * so date (col A) and hours (col F) still get parsed as their natural types,
- * but a bare "07:00" in start/end gets coerced into a serial number that
- * round-trips back through the cell's number format as "0:00", "7:00 AM",
- * etc. — none of which match `isValidHHMM`. Apostrophe-prefix scopes the
- * "store as text" behavior to just the time columns without affecting the
- * date / hours parsing.
- */
-function asSheetText(s: string): string {
-  return s ? `'${s}` : '';
 }
 
 /** Convenience: re-derive `day` from the date and return a row ready to write. */

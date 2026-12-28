@@ -6,12 +6,18 @@
 
 import { createHash } from 'node:crypto';
 import { resilientFetch, SheetsError } from './resilientFetch.js';
+import {
+  asSheetText,
+  CONFIG_TAB_NAME,
+  DAY_ABBREVIATIONS,
+  EMPLOYEE_COLUMNS,
+  encodeRange,
+  SHEETS_API_BASE,
+  TAB_NAME_RE,
+} from '../../shared/sheetsSchema.mjs';
+import { normalizeStoredTime } from '../../shared/timeUtils.mjs';
 
 export { SheetsError };
-
-const SHEETS_API_BASE = 'https://sheets.googleapis.com/v4/spreadsheets';
-const CONFIG_TAB = '_Config';
-const DAY_ABBREV = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
 // Simple in-memory LRU + TTL cache for read operations to reduce Sheets API
 // quota usage. 30s TTL, bounded capacity, busted on mutations.
@@ -125,10 +131,6 @@ async function sheetsFetch(url, token, init) {
   return resilientFetch(url, token, init, { serviceName: 'Google Sheets' });
 }
 
-function encodeRange(tab, range) {
-  return encodeURIComponent(`${tab}!${range}`);
-}
-
 function addDaysISO(iso, days) {
   const [y, m, d] = iso.split('-').map(Number);
   const dt = new Date(Date.UTC(y, m - 1, d));
@@ -142,7 +144,7 @@ function addDaysISO(iso, days) {
 function dayAbbrevForISO(iso) {
   const [y, m, d] = iso.split('-').map(Number);
   const dt = new Date(Date.UTC(y, m - 1, d));
-  return DAY_ABBREV[dt.getUTCDay()];
+  return DAY_ABBREVIATIONS[dt.getUTCDay()];
 }
 
 function isValidISODate(iso) {
@@ -227,39 +229,6 @@ function computeWeekStarts(dates) {
   return Array.from(sundays).sort((a, b) => b.localeCompare(a));
 }
 
-// Apostrophe-prefix forces Sheets to store the cell as text. We need this for
-// start/end specifically — without it, USER_ENTERED parses "07:00" as a time
-// serial and the cell's number format re-renders it on read as "0:00",
-// "7:00 AM", etc. (none of which match the canonical HH:MM regex). Date and
-// hours columns SHOULD parse, so we don't apostrophe those.
-function asSheetText(s) {
-  return s ? `'${s}` : '';
-}
-
-// Tolerant reverse of asSheetText for legacy rows already mangled by the
-// USER_ENTERED round-trip — accepts H:MM, HH:MM, H:MM AM/PM, etc., maps to
-// canonical 24-hour HH:MM. Pass-through if unrecognized.
-function normalizeStoredTime(s) {
-  if (!s) return '';
-  if (/^([01]\d|2[0-3]):([0-5]\d)$/.test(s)) return s;
-  const m = /^\s*(\d{1,2}):(\d{2})(?:\s*([AaPp])\.?[Mm]?\.?)?\s*$/.exec(s);
-  if (!m) return s;
-  let h = Number(m[1]);
-  const mm = Number(m[2]);
-  if (mm > 59) return s;
-  const period = m[3]?.toUpperCase();
-  if (period === 'A') {
-    if (h < 1 || h > 12) return s;
-    if (h === 12) h = 0;
-  } else if (period === 'P') {
-    if (h < 1 || h > 12) return s;
-    if (h !== 12) h += 12;
-  } else if (h > 23) {
-    return s;
-  }
-  return `${String(h).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
-}
-
 async function getValues(sheetId, tabName, range, token) {
   const url = `${SHEETS_API_BASE}/${sheetId}/values/${encodeRange(tabName, range)}`;
   const data = await sheetsFetch(url, token);
@@ -269,7 +238,7 @@ async function getValues(sheetId, tabName, range, token) {
 export async function listEmployees(sheetId, token) {
   const key = callerKey(token, 'employees', sheetId);
   return coalesceRead(key, async () => {
-    const rows = await getValues(sheetId, CONFIG_TAB, 'A:E', token);
+    const rows = await getValues(sheetId, CONFIG_TAB_NAME, 'A:E', token);
     if (rows.length <= 1) return [];
     return rows
       .slice(1)
@@ -486,9 +455,6 @@ export async function deleteSlots(sheetId, tabName, keys, token) {
 // with the React UI for everything related to employees.
 // ============================================================
 
-const EMPLOYEE_HEADER = ['date', 'day', 'slotType', 'start', 'end', 'hours', 'notes'];
-const TAB_NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
-
 function readEmployees(rows) {
   if (rows.length <= 1) return [];
   const out = [];
@@ -529,7 +495,7 @@ export async function createEmployee(sheetId, input, token) {
   }
 
   const [existingRows, tabMap] = await Promise.all([
-    getValues(sheetId, CONFIG_TAB, 'A:E', token),
+    getValues(sheetId, CONFIG_TAB_NAME, 'A:E', token),
     getTabMap(sheetId, token, { fresh: true }),
   ]);
   const existing = readEmployees(existingRows);
@@ -568,7 +534,7 @@ export async function createEmployee(sheetId, input, token) {
             properties: {
               sheetId: newSheetId,
               title: tabName,
-              gridProperties: { rowCount: 1000, columnCount: EMPLOYEE_HEADER.length },
+              gridProperties: { rowCount: 1000, columnCount: EMPLOYEE_COLUMNS.length },
             },
           },
         },
@@ -576,7 +542,7 @@ export async function createEmployee(sheetId, input, token) {
           updateCells: {
             start: { sheetId: newSheetId, rowIndex: 0, columnIndex: 0 },
             rows: [
-              { values: EMPLOYEE_HEADER.map((h) => ({ userEnteredValue: { stringValue: h } })) },
+              { values: EMPLOYEE_COLUMNS.map((h) => ({ userEnteredValue: { stringValue: h } })) },
             ],
             fields: 'userEnteredValue',
           },
@@ -596,7 +562,7 @@ export async function createEmployee(sheetId, input, token) {
 
   // 2. Register the employee in `_Config`.
   await sheetsFetch(
-    `${SHEETS_API_BASE}/${sheetId}/values/${encodeRange(CONFIG_TAB, 'A:E')}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
+    `${SHEETS_API_BASE}/${sheetId}/values/${encodeRange(CONFIG_TAB_NAME, 'A:E')}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
     token,
     {
       method: 'POST',
@@ -620,7 +586,7 @@ export async function createEmployee(sheetId, input, token) {
  * the spec-defined "remove" semantic.
  */
 export async function updateEmployee(sheetId, tabName, patch, token) {
-  const rows = await getValues(sheetId, CONFIG_TAB, 'A:E', token);
+  const rows = await getValues(sheetId, CONFIG_TAB_NAME, 'A:E', token);
   const existing = readEmployees(rows);
   const found = existing.find((e) => e.tabName === tabName);
   if (!found) {
@@ -638,7 +604,7 @@ export async function updateEmployee(sheetId, tabName, patch, token) {
         : found.sortOrder,
   };
   await sheetsFetch(
-    `${SHEETS_API_BASE}/${sheetId}/values/${encodeRange(CONFIG_TAB, `A${found.rowIndex}:E${found.rowIndex}`)}?valueInputOption=USER_ENTERED`,
+    `${SHEETS_API_BASE}/${sheetId}/values/${encodeRange(CONFIG_TAB_NAME, `A${found.rowIndex}:E${found.rowIndex}`)}?valueInputOption=USER_ENTERED`,
     token,
     {
       method: 'PUT',
@@ -665,7 +631,7 @@ export async function updateEmployee(sheetId, tabName, patch, token) {
  * applied (tabName → sortOrder) map.
  */
 export async function reorderEmployees(sheetId, orderedTabNames, token) {
-  const rows = await getValues(sheetId, CONFIG_TAB, 'A:E', token);
+  const rows = await getValues(sheetId, CONFIG_TAB_NAME, 'A:E', token);
   const existing = readEmployees(rows);
   const desired = new Map();
   orderedTabNames.forEach((n, i) => desired.set(String(n), i + 1));
@@ -675,7 +641,7 @@ export async function reorderEmployees(sheetId, orderedTabNames, token) {
     const want = desired.get(e.tabName);
     if (want === undefined || want === e.sortOrder) continue;
     data.push({
-      range: `${CONFIG_TAB}!E${e.rowIndex}:E${e.rowIndex}`,
+      range: `${CONFIG_TAB_NAME}!E${e.rowIndex}:E${e.rowIndex}`,
       values: [[String(want)]],
     });
     applied[e.tabName] = want;
@@ -729,10 +695,10 @@ export async function renameEmployee(sheetId, oldTabName, newTabName, newDisplay
   const isTabRename = trimmedNewTab !== oldTabName;
   const [configRows, tabMap] = isTabRename
     ? await Promise.all([
-        getValues(sheetId, CONFIG_TAB, 'A:E', token),
+        getValues(sheetId, CONFIG_TAB_NAME, 'A:E', token),
         getTabMap(sheetId, token, { fresh: true }),
       ])
-    : [await getValues(sheetId, CONFIG_TAB, 'A:E', token), null];
+    : [await getValues(sheetId, CONFIG_TAB_NAME, 'A:E', token), null];
 
   const existing = readEmployees(configRows);
   const found = existing.find((e) => e.tabName === oldTabName);
@@ -790,7 +756,7 @@ export async function renameEmployee(sheetId, oldTabName, newTabName, newDisplay
   // Update _Config row strictly after updateSheetProperties so a failed tab
   // rename never writes a broken tab name to _Config.
   await sheetsFetch(
-    `${SHEETS_API_BASE}/${sheetId}/values/${encodeRange(CONFIG_TAB, `A${found.rowIndex}:E${found.rowIndex}`)}?valueInputOption=USER_ENTERED`,
+    `${SHEETS_API_BASE}/${sheetId}/values/${encodeRange(CONFIG_TAB_NAME, `A${found.rowIndex}:E${found.rowIndex}`)}?valueInputOption=USER_ENTERED`,
     token,
     {
       method: 'PUT',
