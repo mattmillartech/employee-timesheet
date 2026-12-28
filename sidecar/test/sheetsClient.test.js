@@ -7,6 +7,7 @@ import {
   readSlots,
   reorderEmployees,
   SheetsError,
+  updateEmployee,
   upsertSlots,
 } from '../lib/sheetsClient.js';
 import { resilientFetch } from '../lib/resilientFetch.js';
@@ -239,5 +240,64 @@ describe('sidecar resilientFetch', () => {
       },
     );
     assert.equal(aborted, true);
+  });
+});
+
+describe('sidecar sheetsClient _Config helpers', () => {
+  it('listEmployees omits rowIndex, filters incomplete rows, and sorts by sortOrder', async () => {
+    globalThis.fetch = async () =>
+      jsonResponse({
+        values: [
+          ['tabName', 'displayName', 'active', 'color', 'sortOrder'],
+          ['bob', 'Bob', 'FALSE', '#111', '2'],
+          ['missing-name', '', 'TRUE', '', '0'],
+          ['', 'No Tab', 'TRUE', '', '0'],
+          ['alice', 'Alice', 'TRUE', '#222', '1'],
+        ],
+      });
+
+    const list = await listEmployees('sheet-1', 'tok');
+    assert.deepEqual(list, [
+      { tabName: 'alice', displayName: 'Alice', active: true, color: '#222', sortOrder: 1 },
+      { tabName: 'bob', displayName: 'Bob', active: false, color: '#111', sortOrder: 2 },
+    ]);
+    for (const emp of list) {
+      assert.equal('rowIndex' in emp, false);
+    }
+  });
+
+  it('updateEmployee merges partial patches and PUTs the updated _Config row', async () => {
+    let putUrl = null;
+    let putBody = null;
+
+    globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      const method = String(init?.method ?? 'GET').toUpperCase();
+      if (url.includes('_Config') && method === 'GET') {
+        return jsonResponse({
+          values: [
+            ['tabName', 'displayName', 'active', 'color', 'sortOrder'],
+            ['alice', 'Alice', 'TRUE', '#222', '1'],
+          ],
+        });
+      }
+      if (url.includes('_Config') && method === 'PUT') {
+        putUrl = url;
+        putBody = JSON.parse(String(init?.body ?? '{}'));
+        return jsonResponse({});
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    };
+
+    const updated = await updateEmployee('sheet-1', 'alice', { active: false, sortOrder: 3 }, 'tok');
+    assert.deepEqual(updated, {
+      tabName: 'alice',
+      displayName: 'Alice',
+      active: false,
+      color: '#222',
+      sortOrder: 3,
+    });
+    assert.match(putUrl, /_Config!A2%3AE2\?valueInputOption=USER_ENTERED$/);
+    assert.deepEqual(putBody, { values: [['alice', 'Alice', 'FALSE', '#222', '3']] });
   });
 });

@@ -129,20 +129,26 @@ function encodeRange(tab, range) {
   return encodeURIComponent(`${tab}!${range}`);
 }
 
-function addDaysISO(iso, days) {
+function parseISODateUTC(iso) {
   const [y, m, d] = iso.split('-').map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d));
-  dt.setUTCDate(dt.getUTCDate() + days);
+  return new Date(Date.UTC(y, m - 1, d));
+}
+
+function formatISODateUTC(dt) {
   const yy = dt.getUTCFullYear();
   const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
   const dd = String(dt.getUTCDate()).padStart(2, '0');
   return `${yy}-${mm}-${dd}`;
 }
 
+function addDaysISO(iso, days) {
+  const dt = parseISODateUTC(iso);
+  dt.setUTCDate(dt.getUTCDate() + days);
+  return formatISODateUTC(dt);
+}
+
 function dayAbbrevForISO(iso) {
-  const [y, m, d] = iso.split('-').map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d));
-  return DAY_ABBREV[dt.getUTCDay()];
+  return DAY_ABBREV[parseISODateUTC(iso).getUTCDay()];
 }
 
 function isValidISODate(iso) {
@@ -215,14 +221,9 @@ function computeWeekStarts(dates) {
   }
   const sundays = new Set();
   for (const dateStr of uniqueDates) {
-    const [y, m, d] = dateStr.split('-').map(Number);
-    const dt = new Date(Date.UTC(y, m - 1, d));
-    const dow = dt.getUTCDay(); // 0 = Sunday
-    dt.setUTCDate(dt.getUTCDate() - dow);
-    const yy = dt.getUTCFullYear();
-    const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
-    const dd = String(dt.getUTCDate()).padStart(2, '0');
-    sundays.add(`${yy}-${mm}-${dd}`);
+    const dt = parseISODateUTC(dateStr);
+    dt.setUTCDate(dt.getUTCDate() - dt.getUTCDay()); // 0 = Sunday
+    sundays.add(formatISODateUTC(dt));
   }
   return Array.from(sundays).sort((a, b) => b.localeCompare(a));
 }
@@ -270,17 +271,9 @@ export async function listEmployees(sheetId, token) {
   const key = callerKey(token, 'employees', sheetId);
   return coalesceRead(key, async () => {
     const rows = await getValues(sheetId, CONFIG_TAB, 'A:E', token);
-    if (rows.length <= 1) return [];
-    return rows
-      .slice(1)
-      .map((row) => ({
-        tabName: row[0] ?? '',
-        displayName: row[1] ?? '',
-        active: String(row[2] ?? '').toUpperCase() === 'TRUE',
-        color: row[3] ?? '',
-        sortOrder: Number.parseInt(row[4] ?? '0', 10) || 0,
-      }))
+    return readEmployees(rows)
       .filter((e) => e.tabName && e.displayName)
+      .map(({ rowIndex: _rowIndex, ...emp }) => emp)
       .sort((a, b) => a.sortOrder - b.sortOrder);
   });
 }
@@ -349,15 +342,24 @@ export async function listWeekStarts(sheetId, tabName, token) {
   });
 }
 
-/** Upsert slots by (date, slotType, start). Caller must hold a per-(sheet,tab) mutex. */
-export async function upsertSlots(sheetId, tabName, slots, token) {
+function slotKey(s) {
+  return `${s.date}|${s.slotType}|${s.start}`;
+}
+
+async function readSlotMapForWrite(sheetId, tabName, token) {
   const existing = await readSlots(sheetId, tabName, token, { bypassCache: true });
   const byKey = new Map();
-  for (const s of existing) byKey.set(`${s.date}|${s.slotType}|${s.start}`, s);
+  for (const s of existing) byKey.set(slotKey(s), s);
+  return byKey;
+}
+
+/** Upsert slots by (date, slotType, start). Caller must hold a per-(sheet,tab) mutex. */
+export async function upsertSlots(sheetId, tabName, slots, token) {
+  const byKey = await readSlotMapForWrite(sheetId, tabName, token);
 
   // The same key twice in one request: the last one counts, as it would in two requests.
   const wanted = new Map();
-  for (const s of slots) wanted.set(`${s.date}|${s.slotType}|${s.start}`, s);
+  for (const s of slots) wanted.set(slotKey(s), s);
 
   const updates = [];
   const appends = [];
@@ -372,7 +374,7 @@ export async function upsertSlots(sheetId, tabName, slots, token) {
       s.hours,
       s.notes ?? '',
     ];
-    const match = byKey.get(`${s.date}|${s.slotType}|${s.start}`);
+    const match = byKey.get(slotKey(s));
     if (match) {
       updates.push({
         range: `${tabName}!A${match.rowIndex}:G${match.rowIndex}`,
@@ -440,16 +442,12 @@ export async function upsertSlots(sheetId, tabName, slots, token) {
  * any current row (already gone, never existed, or typo).
  */
 export async function deleteSlots(sheetId, tabName, keys, token) {
-  const existing = await readSlots(sheetId, tabName, token, { bypassCache: true });
-  const byKey = new Map();
-  for (const s of existing) {
-    byKey.set(`${s.date}|${s.slotType}|${s.start}`, s);
-  }
+  const byKey = await readSlotMapForWrite(sheetId, tabName, token);
 
   const matched = [];
   const missed = [];
   for (const k of keys) {
-    const m = byKey.get(`${k.date}|${k.slotType}|${k.start}`);
+    const m = byKey.get(slotKey(k));
     if (!m) missed.push(k);
     else if (!matched.includes(m)) matched.push(m);
   }
@@ -610,6 +608,42 @@ export async function createEmployee(sheetId, input, token) {
   return { tabName, displayName, active, color, sortOrder };
 }
 
+function mergeEmployeePatch(found, patch, overrides = {}) {
+  return {
+    tabName: overrides.tabName ?? found.tabName,
+    displayName:
+      overrides.displayName ??
+      (patch.displayName !== undefined ? String(patch.displayName) : found.displayName),
+    active: patch.active !== undefined ? Boolean(patch.active) : found.active,
+    color: patch.color !== undefined ? String(patch.color) : found.color,
+    sortOrder:
+      patch.sortOrder !== undefined && Number.isFinite(Number(patch.sortOrder))
+        ? Number(patch.sortOrder)
+        : found.sortOrder,
+  };
+}
+
+async function putConfigRow(sheetId, rowIndex, employee, token) {
+  await sheetsFetch(
+    `${SHEETS_API_BASE}/${sheetId}/values/${encodeRange(CONFIG_TAB, `A${rowIndex}:E${rowIndex}`)}?valueInputOption=USER_ENTERED`,
+    token,
+    {
+      method: 'PUT',
+      body: JSON.stringify({
+        values: [
+          [
+            employee.tabName,
+            employee.displayName,
+            employee.active ? 'TRUE' : 'FALSE',
+            employee.color,
+            String(employee.sortOrder),
+          ],
+        ],
+      }),
+    },
+  );
+}
+
 /**
  * Patch an employee's `_Config` row. Only the fields present in `patch` are
  * changed; everything else stays as it was. Throws 404 if the tabName isn't
@@ -626,35 +660,8 @@ export async function updateEmployee(sheetId, tabName, patch, token) {
   if (!found) {
     throw new SheetsError(404, `Employee not found in _Config: ${tabName}`);
   }
-  const next = {
-    tabName: found.tabName,
-    displayName:
-      patch.displayName !== undefined ? String(patch.displayName) : found.displayName,
-    active: patch.active !== undefined ? Boolean(patch.active) : found.active,
-    color: patch.color !== undefined ? String(patch.color) : found.color,
-    sortOrder:
-      patch.sortOrder !== undefined && Number.isFinite(Number(patch.sortOrder))
-        ? Number(patch.sortOrder)
-        : found.sortOrder,
-  };
-  await sheetsFetch(
-    `${SHEETS_API_BASE}/${sheetId}/values/${encodeRange(CONFIG_TAB, `A${found.rowIndex}:E${found.rowIndex}`)}?valueInputOption=USER_ENTERED`,
-    token,
-    {
-      method: 'PUT',
-      body: JSON.stringify({
-        values: [
-          [
-            next.tabName,
-            next.displayName,
-            next.active ? 'TRUE' : 'FALSE',
-            next.color,
-            String(next.sortOrder),
-          ],
-        ],
-      }),
-    },
-  );
+  const next = mergeEmployeePatch(found, patch);
+  await putConfigRow(sheetId, found.rowIndex, next, token);
   bustCache(cacheKey('employees', sheetId));
   return next;
 }
@@ -780,42 +787,19 @@ export async function renameEmployee(sheetId, oldTabName, newTabName, newDisplay
     }
   }
 
-  const active = patch.active !== undefined ? Boolean(patch.active) : found.active;
-  const color = patch.color !== undefined ? String(patch.color) : found.color;
-  const sortOrder =
-    patch.sortOrder !== undefined && Number.isFinite(Number(patch.sortOrder))
-      ? Number(patch.sortOrder)
-      : found.sortOrder;
+  const next = mergeEmployeePatch(found, patch, {
+    tabName: trimmedNewTab,
+    displayName: trimmedDisplay,
+  });
 
   // Update _Config row strictly after updateSheetProperties so a failed tab
   // rename never writes a broken tab name to _Config.
-  await sheetsFetch(
-    `${SHEETS_API_BASE}/${sheetId}/values/${encodeRange(CONFIG_TAB, `A${found.rowIndex}:E${found.rowIndex}`)}?valueInputOption=USER_ENTERED`,
-    token,
-    {
-      method: 'PUT',
-      body: JSON.stringify({
-        values: [[
-          trimmedNewTab,
-          trimmedDisplay,
-          active ? 'TRUE' : 'FALSE',
-          color,
-          String(sortOrder),
-        ]],
-      }),
-    },
-  );
+  await putConfigRow(sheetId, found.rowIndex, next, token);
 
   bustCache(cacheKey('employees', sheetId));
   bustTabCache(sheetId, oldTabName);
   if (isTabRename) {
     bustTabCache(sheetId, trimmedNewTab);
   }
-  return {
-    tabName: trimmedNewTab,
-    displayName: trimmedDisplay,
-    active,
-    color,
-    sortOrder,
-  };
+  return next;
 }

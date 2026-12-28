@@ -129,3 +129,170 @@ describe('PATCH /api/employees/:tabName rename delegation', () => {
     }
   });
 });
+
+async function withTestServer(fn) {
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    await fn(baseUrl);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+describe('derived schemas and write-route error paths', () => {
+  it('validates DeleteKey via derived SlotInput rules on DELETE /api/hours/:tabName', async () => {
+    await withTestServer(async (baseUrl) => {
+      const headers = {
+        Authorization: 'Bearer test-token',
+        'Content-Type': 'application/json',
+      };
+
+      const badDate = await originalFetch(`${baseUrl}/api/hours/alice?sheetId=s1`, {
+        method: 'DELETE',
+        headers,
+        body: JSON.stringify([{ date: '2026/01/05', slotType: 'work', start: '09:00' }]),
+      });
+      assert.equal(badDate.status, 400);
+      const badDateBody = await badDate.json();
+      assert.equal(badDateBody.error, 'invalid_body');
+      assert.ok(badDateBody.issues.some((i) => i.message.includes('YYYY-MM-DD')));
+
+      const badStart = await originalFetch(`${baseUrl}/api/hours/alice?sheetId=s1`, {
+        method: 'DELETE',
+        headers,
+        body: JSON.stringify([{ date: '2026-01-05', slotType: 'work', start: '25:00' }]),
+      });
+      assert.equal(badStart.status, 400);
+      const badStartBody = await badStart.json();
+      assert.equal(badStartBody.error, 'invalid_body');
+      assert.ok(badStartBody.issues.some((i) => i.message.includes('HH:MM')));
+
+      const badType = await originalFetch(`${baseUrl}/api/hours/alice?sheetId=s1`, {
+        method: 'DELETE',
+        headers,
+        body: JSON.stringify([{ date: '2026-01-05', slotType: 'lunch', start: '09:00' }]),
+      });
+      assert.equal(badType.status, 400);
+      assert.equal((await badType.json()).error, 'invalid_body');
+    });
+  });
+
+  it('validates EmployeePatchInput via derived EmployeeCreateInput rules on PATCH /api/employees/:tabName', async () => {
+    await withTestServer(async (baseUrl) => {
+      const headers = {
+        Authorization: 'Bearer test-token',
+        'Content-Type': 'application/json',
+      };
+
+      // Empty body and unknown-only body must fail the at-least-one-field refine check.
+      for (const payload of [{}, { unknownField: 'x' }]) {
+        const res = await originalFetch(`${baseUrl}/api/employees/alice?sheetId=s1`, {
+          method: 'PATCH',
+          headers,
+          body: JSON.stringify(payload),
+        });
+        assert.equal(res.status, 400);
+        const body = await res.json();
+        assert.equal(body.error, 'invalid_body');
+        assert.ok(body.issues.some((i) => i.message.includes('patch must include at least one')));
+      }
+
+      // Invalid tabName regex and empty displayName inherited from EmployeeCreateInput.
+      const badTab = await originalFetch(`${baseUrl}/api/employees/alice?sheetId=s1`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ tabName: 'Bad_Tab!' }),
+      });
+      assert.equal(badTab.status, 400);
+      const badTabBody = await badTab.json();
+      assert.equal(badTabBody.error, 'invalid_body');
+      assert.ok(badTabBody.issues.some((i) => i.message.includes('tabName must be lowercase')));
+
+      const badDisplay = await originalFetch(`${baseUrl}/api/employees/alice?sheetId=s1`, {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ displayName: '' }),
+      });
+      assert.equal(badDisplay.status, 400);
+      assert.equal((await badDisplay.json()).error, 'invalid_body');
+    });
+  });
+
+  it('enforces missing_sheet_id, 201 on POST /api/employees, and sendError on upstream failure', async () => {
+    await withTestServer(async (baseUrl) => {
+      const headers = {
+        Authorization: 'Bearer test-token',
+        'Content-Type': 'application/json',
+      };
+
+      // Missing sheetId on write route returns 400 missing_sheet_id before body parsing.
+      const noSheet = await originalFetch(`${baseUrl}/api/employees`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({}),
+      });
+      assert.equal(noSheet.status, 400);
+      assert.equal((await noSheet.json()).error, 'missing_sheet_id');
+
+      // Invalid body on PUT /api/employees/order returns 400 invalid_body.
+      const badOrder = await originalFetch(`${baseUrl}/api/employees/order?sheetId=s1`, {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({ orderedTabNames: [] }),
+      });
+      assert.equal(badOrder.status, 400);
+      assert.equal((await badOrder.json()).error, 'invalid_body');
+
+      // Valid POST /api/employees returns 201.
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        if (u.startsWith(baseUrl)) return originalFetch(url, init);
+        if (u.includes('_Config!A%3AE') && (init?.method ?? 'GET') === 'GET') {
+          return jsonResponse({ values: [['tabName', 'displayName', 'active', 'color', 'sortOrder']] });
+        }
+        if (u.includes('fields=sheets')) {
+          return jsonResponse({ sheets: [{ properties: { sheetId: 0, title: '_Config' } }] });
+        }
+        if (u.includes(':batchUpdate')) {
+          return jsonResponse({ replies: [{ addSheet: { properties: { sheetId: 55 } } }] });
+        }
+        return jsonResponse({});
+      };
+
+      const created = await originalFetch(`${baseUrl}/api/employees?sheetId=s1`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ tabName: 'charlie', displayName: 'Charlie' }),
+      });
+      assert.equal(created.status, 201);
+      assert.deepEqual(await created.json(), {
+        tabName: 'charlie',
+        displayName: 'Charlie',
+        active: true,
+        color: '',
+        sortOrder: 1,
+      });
+
+      // Upstream error on POST /api/hours/:tabName is routed through sendError.
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        if (u.startsWith(baseUrl)) return originalFetch(url, init);
+        return jsonResponse({ error: { message: 'Forbidden' } }, 403);
+      };
+
+      const errRes = await originalFetch(`${baseUrl}/api/hours/alice?sheetId=s1`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify([
+          { date: '2026-01-05', slotType: 'work', start: '09:00', end: '17:00', hours: 8 },
+        ]),
+      });
+      assert.equal(errRes.status, 403);
+      assert.equal((await errRes.json()).error, 'SheetsError');
+      assert.equal(mutexes.size, 0);
+    });
+  });
+});
