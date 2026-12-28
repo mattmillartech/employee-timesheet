@@ -1,15 +1,16 @@
-import { useState, type JSX } from 'react';
+import { useEffect, useState, type JSX } from 'react';
 import { toast } from 'sonner';
 import { FileSpreadsheet, ExternalLink, Plus } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
 import { useSheet } from '@/contexts/SheetContext';
 import { useSheetRunner } from '@/hooks/useSheetData';
+import { useCreateEmployee } from '@/hooks/useCreateEmployee';
 import { AddEmployeeModal } from '@/components/ui/AddEmployeeModal';
 import { EditEmployeeModal } from '@/components/ui/EditEmployeeModal';
 import { SettingsPanel } from '@/components/ui/SettingsPanel';
 import {
-  createEmployeeTab,
   initOrRebuildDashboardTab,
+  parseSheetId,
   renameEmployee,
   updateConfigOrder,
   updateEmployee,
@@ -33,7 +34,8 @@ const COMMON_TIMEZONES = [
 export function SettingsPage(): JSX.Element {
   const {
     sheetId,
-    setSheetId,
+    validateAndSetSheetId,
+    status: sheetStatus,
     settings,
     setTimezone,
     setDisplayMode,
@@ -43,14 +45,22 @@ export function SettingsPage(): JSX.Element {
   } = useSheet();
   const { email } = useAuth();
   const run = useSheetRunner();
+  const handleCreateEmployee = useCreateEmployee();
 
   const [sheetIdDraft, setSheetIdDraft] = useState(sheetId);
+  const [validatingSheet, setValidatingSheet] = useState(false);
+  const [sheetSwitchError, setSheetSwitchError] = useState<string | null>(null);
   const [savingTz, setSavingTz] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [editingEmployee, setEditingEmployee] = useState<Employee | null>(null);
   const [dashboardBusy, setDashboardBusy] = useState(false);
   const [creatingSheet, setCreatingSheet] = useState(false);
+
+  useEffect(() => {
+    setSheetIdDraft(sheetId);
+    setSheetSwitchError(null);
+  }, [sheetId]);
 
   const syncDashboardTab = async (activeList: readonly Employee[]): Promise<void> => {
     try {
@@ -62,26 +72,18 @@ export function SettingsPage(): JSX.Element {
     }
   };
 
-  const handleCreateEmployee = async ({
-    displayName,
-    tabName,
-  }: {
-    displayName: string;
-    tabName: string;
-  }): Promise<void> => {
-    const nextSort = employees.length > 0
-      ? Math.max(...employees.map((e) => e.sortOrder)) + 1
-      : 1;
-    await run((t) => createEmployeeTab(sheetId, tabName, displayName, t, nextSort));
-    toast.success(`Added ${displayName}`);
-    await refreshEmployees();
-    await syncDashboardTab([...employees.filter((e) => e.active), {
-      tabName,
-      displayName,
-      active: true,
-      color: '',
-      sortOrder: nextSort,
-    }]);
+  const handleUseSheet = async (): Promise<void> => {
+    setSheetSwitchError(null);
+    setValidatingSheet(true);
+    try {
+      const nextId = await validateAndSetSheetId(sheetIdDraft);
+      setSheetIdDraft(nextId);
+      toast.success('Connected to Google Sheet.');
+    } catch (err) {
+      setSheetSwitchError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setValidatingSheet(false);
+    }
   };
 
   const handleEditEmployee = (emp: Employee): void => {
@@ -223,29 +225,50 @@ export function SettingsPage(): JSX.Element {
 
         <div className="space-y-2">
           <label className="text-sm font-medium" htmlFor="sheet-id">
-            Switch to a different sheet (paste ID)
+            Switch to a different sheet (paste URL or ID)
           </label>
           <div className="flex gap-2">
             <input
               id="sheet-id"
               type="text"
               value={sheetIdDraft}
-              onChange={(e) => setSheetIdDraft(e.target.value)}
+              onChange={(e) => {
+                setSheetIdDraft(e.target.value);
+                if (sheetSwitchError) setSheetSwitchError(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  if (!validatingSheet && sheetIdDraft.trim()) {
+                    void handleUseSheet();
+                  }
+                }
+              }}
               className="flex-1 rounded-md border border-border bg-surface-2 px-3 py-2 font-mono text-sm"
-              placeholder="opaque ID from the sheet URL"
+              placeholder="Google Sheets URL or sheet ID"
+              aria-invalid={sheetSwitchError ? 'true' : 'false'}
             />
             <button
               type="button"
-              onClick={() => setSheetId(sheetIdDraft.trim())}
-              disabled={!sheetIdDraft.trim() || sheetIdDraft.trim() === sheetId}
+              onClick={() => void handleUseSheet()}
+              disabled={
+                validatingSheet ||
+                !sheetIdDraft.trim() ||
+                (parseSheetId(sheetIdDraft) === sheetId && sheetStatus !== 'error')
+              }
               className="rounded-md bg-primary text-primary-fg px-4 py-2 text-sm font-medium disabled:opacity-50"
             >
-              Use this sheet
+              {validatingSheet ? 'Checking…' : 'Use this sheet'}
             </button>
           </div>
+          {sheetSwitchError ? (
+            <p role="alert" className="text-xs text-danger">
+              {sheetSwitchError}
+            </p>
+          ) : null}
           <p className="text-xs text-muted">
-            The sheet must already be accessible by {email ?? 'the signed-in account'}.
-            Stored per-account in localStorage.
+            Paste a full Google Sheets URL or sheet ID. Access is verified for{' '}
+            {email ?? 'the signed-in account'} before saving.
           </p>
         </div>
 

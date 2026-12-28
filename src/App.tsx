@@ -3,6 +3,7 @@ import { Routes, Route, Navigate } from 'react-router';
 import { Toaster } from 'sonner';
 import { useAuth } from './contexts/AuthContext';
 import { AppShell } from './components/layout/AppShell';
+import { RouteErrorBoundary } from './components/ui/ErrorBoundary';
 
 const LoginPage = lazy(() =>
   import('./pages/LoginPage').then((m) => ({ default: m.LoginPage })),
@@ -39,9 +40,11 @@ export function App(): JSX.Element {
   if (status !== 'signed-in') {
     return (
       <>
-        <Suspense fallback={fullScreenLoadingFallback}>
-          <LoginPage />
-        </Suspense>
+        <RouteErrorBoundary>
+          <Suspense fallback={fullScreenLoadingFallback}>
+            <LoginPage />
+          </Suspense>
+        </RouteErrorBoundary>
         <Toaster position="top-right" richColors closeButton />
       </>
     );
@@ -50,14 +53,16 @@ export function App(): JSX.Element {
   return (
     <>
       <AppShell>
-        <Suspense fallback={routeLoadingFallback}>
-          <Routes>
-            <Route path="/" element={<DashboardPage />} />
-            <Route path="/entry" element={<EntryPage />} />
-            <Route path="/settings" element={<SettingsPage />} />
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
-        </Suspense>
+        <RouteErrorBoundary>
+          <Suspense fallback={routeLoadingFallback}>
+            <Routes>
+              <Route path="/" element={<DashboardPage />} />
+              <Route path="/entry" element={<EntryPage />} />
+              <Route path="/settings" element={<SettingsPage />} />
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </Suspense>
+        </RouteErrorBoundary>
       </AppShell>
       <Toaster position="top-right" richColors closeButton />
     </>

@@ -24,18 +24,22 @@ import {
   createTimesheetSpreadsheet,
   ensureSettingsTab,
   getEmployees,
+  parseSheetId,
+  verifySheetAccess,
   writeAppSetting,
 } from '@/lib/sheetsApi';
 import { listAppTimesheets, readAppPrefs, writeAppPrefs } from '@/lib/driveApi';
 import type { AppSettings, DisplayMode, Employee } from '@/types';
 
-type Status = 'idle' | 'loading' | 'provisioning' | 'ready' | 'error';
+export type SheetStatus = 'idle' | 'loading' | 'provisioning' | 'ready' | 'error';
 
 type SheetContextValue = {
   sheetId: string;
   setSheetId: (id: string) => void;
-  status: Status;
+  validateAndSetSheetId: (rawInput: string) => Promise<string>;
+  status: SheetStatus;
   error: string | null;
+  retry: () => Promise<void>;
   employees: Employee[];
   activeEmployees: Employee[];
   refreshEmployees: () => Promise<void>;
@@ -90,8 +94,9 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
   const run = useSheetRunner();
 
   const [sheetId, setSheetIdState] = useState<string>(() => resolveLocalFallback(null));
-  const [status, setStatus] = useState<Status>('idle');
+  const [status, setStatus] = useState<SheetStatus>('idle');
   const [error, setError] = useState<string | null>(null);
+  const [bootstrapNonce, setBootstrapNonce] = useState(0);
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [settings, setSettings] = useState<AppSettings>({
     timezone: DEFAULT_TIMEZONE,
@@ -199,24 +204,65 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
 
   const loadAll = useCallback((): Promise<void> => loadAllFor(sheetId), [loadAllFor, sheetId]);
 
+  const retry = useCallback(async (): Promise<void> => {
+    if (authStatus !== 'signed-in') return;
+    if (!sheetId) {
+      loadedRef.current = null;
+      setBootstrapNonce((n) => n + 1);
+      return;
+    }
+    loadedRef.current = null;
+    await loadAllFor(sheetId);
+  }, [authStatus, loadAllFor, sheetId]);
+
+  const validateAndSetSheetId = useCallback(
+    async (rawInput: string): Promise<string> => {
+      const parsed = parseSheetId(rawInput);
+      if (!parsed) {
+        throw new Error('Enter a valid Google Sheets URL or sheet ID.');
+      }
+      await run((t) => verifySheetAccess(parsed, t));
+      loadedRef.current = null;
+      setSheetId(parsed);
+      if (parsed === sheetId) {
+        void loadAllFor(parsed);
+      }
+      return parsed;
+    },
+    [loadAllFor, run, setSheetId, sheetId],
+  );
+
   const provisionNewSheet = useCallback(async (): Promise<string> => {
     if (!email) throw new Error('No signed-in user — cannot provision a sheet.');
     setStatus('provisioning');
     setError(null);
-    const title = `${DEFAULT_NEW_SHEET_TITLE} — ${email}`;
-    const newId = await run((t) => createTimesheetSpreadsheet(title, t));
-    persistSheetIdForUser(email, newId);
-    setSheetIdState(newId);
-    return newId;
+    try {
+      const title = `${DEFAULT_NEW_SHEET_TITLE} — ${email}`;
+      const newId = await run((t) => createTimesheetSpreadsheet(title, t));
+      persistSheetIdForUser(email, newId);
+      setSheetIdState(newId);
+      return newId;
+    } catch (err) {
+      setStatus('error');
+      setError(err instanceof Error ? err.message : String(err));
+      throw err;
+    }
   }, [email, run]);
 
   const createNewSheetForUser = useCallback(async (): Promise<string> => {
     const newId = await provisionNewSheet();
+    void run((t) => writeAppPrefs(t, { sheetId: newId }, prefsFileIdRef.current ?? undefined))
+      .then((fileId) => {
+        prefsFileIdRef.current = fileId;
+      })
+      .catch((err) => {
+        console.warn('[sheet-context] writeAppPrefs after createNewSheet failed', err);
+      });
     // Immediately trigger loadAll for the new sheet.
     // (loadAll depends on sheetId state — the setSheetIdState above will
     // trigger a re-render whose effect runs loadAll; we return early.)
     return newId;
-  }, [provisionNewSheet]);
+  }, [provisionNewSheet, run]);
 
   // On sign-in, resolve the sheet id for the current account. Drive prefs
   // are authoritative — the same file lives in the user's Drive and is
@@ -355,7 +401,7 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authStatus, email]);
+  }, [authStatus, email, bootstrapNonce]);
 
   // Re-run loadAll whenever sheetId changes while signed in.
   useEffect(() => {
@@ -391,8 +437,10 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
     () => ({
       sheetId,
       setSheetId,
+      validateAndSetSheetId,
       status,
       error,
+      retry,
       employees,
       activeEmployees,
       refreshEmployees,
@@ -404,8 +452,10 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
     [
       sheetId,
       setSheetId,
+      validateAndSetSheetId,
       status,
       error,
+      retry,
       employees,
       activeEmployees,
       refreshEmployees,
