@@ -76,15 +76,21 @@ export async function readAppPrefs(
   const q = encodeURIComponent(
     `name='${PREFS_FILE_NAME}' and mimeType='${PREFS_MIME}' and trashed=false`,
   );
-  const fields = encodeURIComponent('files(id,name,modifiedTime)');
+  const fields = encodeURIComponent('files(id,name,modifiedTime,appProperties)');
   const path = `/files?q=${q}&fields=${fields}&pageSize=10&spaces=drive&orderBy=modifiedTime desc`;
-  const data = await driveFetch<{ files?: { id: string; name: string }[] }>(path, token);
+  const data = await driveFetch<{
+    files?: { id: string; name: string; appProperties?: Record<string, string> }[];
+  }>(path, token);
   const file = data.files?.[0];
   if (!file) return null;
-  // Fetch the file body via resilientFetch (includes AbortController timeout,
-  // cache: 'no-store', and bounded retry on transient 429/5xx).
-  // A failed read is thrown, never taken for empty prefs: the caller would write
-  // this browser's own choice over the saved one.
+  const sheetId = file.appProperties?.sheetId;
+  if (typeof sheetId === 'string' && sheetId.length > 0) {
+    return { prefs: { sheetId }, fileId: file.id };
+  }
+  // Legacy fallback: fetch the file body via resilientFetch (includes
+  // AbortController timeout, cache: 'no-store', and bounded retry on transient
+  // 429/5xx). A failed read is thrown, never taken for empty prefs: the caller
+  // would write this browser's own choice over the saved one.
   const text = await resilientFetch<string>(
     `${DRIVE_API_BASE}/files/${file.id}?alt=media`,
     token,
@@ -104,7 +110,9 @@ export async function readAppPrefs(
 /**
  * Write the app's prefs file. If `existingFileId` is provided we PATCH it
  * (in place, preserving the same Drive file across writes); otherwise we
- * create a fresh file in the user's Drive root via multipart upload.
+ * create a fresh file in the user's Drive root. Both paths use multipart
+ * upload so `appProperties.sheetId` stays in sync with the JSON body,
+ * letting `readAppPrefs` resolve the sheet ID in a single `files.list` call.
  *
  * Returns the file ID — caller should hold onto it to avoid creating a
  * duplicate prefs file on every save.
@@ -115,25 +123,14 @@ export async function writeAppPrefs(
   existingFileId?: string,
 ): Promise<string> {
   const body = JSON.stringify(prefs);
-  if (existingFileId) {
-    const url = `${DRIVE_UPLOAD_BASE}/files/${existingFileId}?uploadType=media`;
-    await resilientFetch(
-      url,
-      token,
-      {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': PREFS_MIME,
-        },
-        body,
-      },
-      { serviceName: 'Google Drive' },
-    );
-    return existingFileId;
-  }
-  // Multipart create — metadata + body in a single request.
   const boundary = `boundary-${Math.random().toString(36).slice(2)}`;
-  const metadata = { name: PREFS_FILE_NAME, mimeType: PREFS_MIME };
+  const metadata = existingFileId
+    ? { appProperties: { sheetId: prefs.sheetId || null } }
+    : {
+        name: PREFS_FILE_NAME,
+        mimeType: PREFS_MIME,
+        ...(prefs.sheetId ? { appProperties: { sheetId: prefs.sheetId } } : {}),
+      };
   const multipart =
     `--${boundary}\r\n` +
     `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
@@ -142,11 +139,14 @@ export async function writeAppPrefs(
     `Content-Type: ${PREFS_MIME}\r\n\r\n` +
     `${body}\r\n` +
     `--${boundary}--`;
-  const created = await resilientFetch<{ id?: string }>(
-    `${DRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id`,
+  const url = existingFileId
+    ? `${DRIVE_UPLOAD_BASE}/files/${existingFileId}?uploadType=multipart`
+    : `${DRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id`;
+  const res = await resilientFetch<{ id?: string }>(
+    url,
     token,
     {
-      method: 'POST',
+      method: existingFileId ? 'PATCH' : 'POST',
       headers: {
         'Content-Type': `multipart/related; boundary=${boundary}`,
       },
@@ -154,8 +154,11 @@ export async function writeAppPrefs(
     },
     { serviceName: 'Google Drive' },
   );
-  if (!created?.id) {
+  if (existingFileId) {
+    return existingFileId;
+  }
+  if (!res?.id) {
     throw new SheetsApiError(500, 'Drive prefs create returned no id');
   }
-  return created.id;
+  return res.id;
 }
