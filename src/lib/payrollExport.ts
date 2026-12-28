@@ -1,4 +1,10 @@
-import type { DashboardView } from './dashboardAggregator';
+import type {
+  AllTimeView,
+  DashboardView,
+  MonthView,
+  WeekView,
+  YearView,
+} from './dashboardAggregator';
 import { formatHoursShort } from './timeUtils';
 import { format, parseISODate } from './dateUtils';
 
@@ -11,9 +17,12 @@ export function dashboardToTSV(view: DashboardView): string {
     case 'week':
       return weekToTSV(view);
     case 'month':
-      return monthToTSV(view);
+      return numericMatrixToTSV(
+        view.weekStartsISO.map((iso) => `Week of ${dayHeader(iso)}`),
+        view,
+      );
     case 'year':
-      return yearToTSV(view);
+      return numericMatrixToTSV(view.monthLabels, view);
     case 'all':
       return allTimeToTSV(view);
     default: {
@@ -28,7 +37,15 @@ function dayHeader(iso: string): string {
   return d ? format(d, 'EEE d') : iso;
 }
 
-function weekToTSV(view: import('./dashboardAggregator').WeekView): string {
+function formatTotalRow(columnTotals: readonly number[], grandTotal: number): string {
+  return [
+    'TOTAL',
+    ...columnTotals.map((t) => (t === 0 ? '—' : formatHoursShort(t))),
+    formatHoursShort(grandTotal),
+  ].join('\t');
+}
+
+function weekToTSV(view: WeekView): string {
   const header = ['Employee', ...view.daysISO.map(dayHeader), 'TOTAL'];
   const lines: string[] = [header.join('\t')];
   for (const row of view.rows) {
@@ -39,18 +56,15 @@ function weekToTSV(view: import('./dashboardAggregator').WeekView): string {
     );
     lines.push([row.employee.displayName, ...cells, formatHoursShort(row.rowTotal)].join('\t'));
   }
-  lines.push(
-    ['TOTAL', ...view.columnTotals.map((t) => (t === 0 ? '—' : formatHoursShort(t))), formatHoursShort(view.grandTotal)].join('\t'),
-  );
+  lines.push(formatTotalRow(view.columnTotals, view.grandTotal));
   return lines.join('\n');
 }
 
-function monthToTSV(view: import('./dashboardAggregator').MonthView): string {
-  const header = [
-    'Employee',
-    ...view.weekStartsISO.map((iso) => `Week of ${dayHeader(iso)}`),
-    'TOTAL',
-  ];
+function numericMatrixToTSV(
+  columnHeaders: readonly string[],
+  view: MonthView | YearView,
+): string {
+  const header = ['Employee', ...columnHeaders, 'TOTAL'];
   const lines: string[] = [header.join('\t')];
   for (const row of view.rows) {
     lines.push(
@@ -61,39 +75,11 @@ function monthToTSV(view: import('./dashboardAggregator').MonthView): string {
       ].join('\t'),
     );
   }
-  lines.push(
-    [
-      'TOTAL',
-      ...view.columnTotals.map((t) => (t === 0 ? '—' : formatHoursShort(t))),
-      formatHoursShort(view.grandTotal),
-    ].join('\t'),
-  );
+  lines.push(formatTotalRow(view.columnTotals, view.grandTotal));
   return lines.join('\n');
 }
 
-function yearToTSV(view: import('./dashboardAggregator').YearView): string {
-  const header = ['Employee', ...view.monthLabels, 'TOTAL'];
-  const lines: string[] = [header.join('\t')];
-  for (const row of view.rows) {
-    lines.push(
-      [
-        row.employee.displayName,
-        ...row.cells.map((v) => (v === 0 ? '—' : formatHoursShort(v))),
-        formatHoursShort(row.rowTotal),
-      ].join('\t'),
-    );
-  }
-  lines.push(
-    [
-      'TOTAL',
-      ...view.columnTotals.map((t) => (t === 0 ? '—' : formatHoursShort(t))),
-      formatHoursShort(view.grandTotal),
-    ].join('\t'),
-  );
-  return lines.join('\n');
-}
-
-function allTimeToTSV(view: import('./dashboardAggregator').AllTimeView): string {
+function allTimeToTSV(view: AllTimeView): string {
   const header = ['Employee', 'First Entry', 'Last Entry', 'Days Worked', 'TOTAL Hours'];
   const lines: string[] = [header.join('\t')];
   for (const row of view.rows) {
