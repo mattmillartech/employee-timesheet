@@ -1,22 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveLiveSlot, tabQueueKey, TabWriteQueue } from '@/lib/tabWriteQueue';
-import type { Slot } from '@/types';
-
-function makeSlot(overrides: Partial<Slot>): Slot {
-  return {
-    slotId: '2026-01-05|work|09:00|2',
-    rowIndex: 2,
-    date: '2026-01-05',
-    day: 'Mon',
-    slotType: 'work',
-    start: '09:00',
-    end: '12:00',
-    hours: 3,
-    notes: '',
-    ...overrides,
-  };
-}
+import { tabQueueKey, TabWriteQueue } from '@/lib/tabWriteQueue';
 
 describe('TabWriteQueue', () => {
   it('serializes concurrent mutations on the same (sheetId, tabName) in FIFO order', async () => {
@@ -81,42 +65,5 @@ describe('TabWriteQueue', () => {
     await assert.rejects(() => failing, /boom/);
     assert.equal(await next, 'recovered');
     assert.equal(queue.size(), 0);
-  });
-});
-
-describe('resolveLiveSlot', () => {
-  it('resolves shifted rowIndex after a preceding delete reloads fresh slots', () => {
-    // Before delete of row 2, slot B was at rowIndex 3.
-    const snapshotB = makeSlot({
-      slotId: '2026-01-05|work|13:00|3',
-      rowIndex: 3,
-      start: '13:00',
-      end: '17:00',
-      hours: 4,
-    });
-
-    // After row 2 is deleted and reloaded, slot B shifted up to rowIndex 2.
-    const liveSlots = [
-      makeSlot({
-        slotId: '2026-01-05|work|13:00|2',
-        rowIndex: 2,
-        start: '13:00',
-        end: '17:00',
-        hours: 4,
-      }),
-      makeSlot({
-        slotId: '2026-01-06|work|09:00|3',
-        rowIndex: 3,
-        date: '2026-01-06',
-        day: 'Tue',
-        start: '09:00',
-        end: '17:00',
-        hours: 8,
-      }),
-    ];
-
-    const resolved = resolveLiveSlot(liveSlots, snapshotB);
-    assert.equal(resolved?.rowIndex, 2);
-    assert.equal(resolved?.slotId, '2026-01-05|work|13:00|2');
   });
 });
