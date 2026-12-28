@@ -383,7 +383,7 @@ describe('Solution 2: Tab metadata cache and parallelized Sheets requests', () =
     assert.equal(metaCalls, 1, 'metadata cache must be reused');
   });
 
-  it('createEmployee runs preflight checks in parallel and registers the employee only after the tab has its header', async () => {
+  it('createEmployee runs preflight checks in parallel and folds _Config appendCells into one batchUpdate', async () => {
     const preflightGate = createDeferred();
     const writes = [];
     let preflightActive = 0;
@@ -409,20 +409,34 @@ describe('Solution 2: Tab metadata cache and parallelized Sheets requests', () =
       }
       if (method === 'POST' && u.includes(':batchUpdate')) {
         const { requests } = JSON.parse(init.body);
+        assert.equal(requests.length, 3, 'batchUpdate must include addSheet, header updateCells, and _Config appendCells');
         const id = requests[0].addSheet.properties.sheetId;
         assert.equal(requests[1].updateCells.start.sheetId, id);
         assert.equal(
           requests[1].updateCells.rows[0].values[0].userEnteredValue.stringValue,
           'date',
         );
-        writes.push('tab with header');
-        return jsonResponse({
-          replies: [{ addSheet: { properties: { sheetId: 99, title: 'bob' } } }, {}],
+        assert.deepEqual(requests[2], {
+          appendCells: {
+            sheetId: 0,
+            rows: [
+              {
+                values: [
+                  { userEnteredValue: { stringValue: 'bob' } },
+                  { userEnteredValue: { stringValue: 'Bob' } },
+                  { userEnteredValue: { boolValue: true } },
+                  { userEnteredValue: { stringValue: '#00f' } },
+                  { userEnteredValue: { numberValue: 1 } },
+                ],
+              },
+            ],
+            fields: 'userEnteredValue',
+          },
         });
-      }
-      if (method === 'POST' && u.includes('_Config!A%3AE:append')) {
-        writes.push('_Config');
-        return jsonResponse({});
+        writes.push('batchUpdate');
+        return jsonResponse({
+          replies: [{ addSheet: { properties: { sheetId: 99, title: 'bob' } } }, {}, {}],
+        });
       }
       throw new Error(`Unexpected request: ${method} ${u}`);
     };
@@ -440,12 +454,62 @@ describe('Solution 2: Tab metadata cache and parallelized Sheets requests', () =
       sortOrder: 1,
     });
     assert.equal(maxPreflight, 2, 'preflight _Config and metadata reads must run in parallel');
-    assert.deepEqual(writes, ['tab with header', '_Config']);
+    assert.deepEqual(writes, ['batchUpdate']);
     assert.equal(
       _internal.readCache.get(_internal.callerKey(TOKEN, 'tabs', SHEET_ID)).value.get('bob'),
       99,
-      'tabs metadata cache should include newly created tab',
+      'tabs metadata cache should include newly created tab for caller',
     );
+    assert.equal(
+      _internal.readCache.has(_internal.callerKey('other-token', 'tabs', SHEET_ID)),
+      false,
+      'tabs metadata cache must stay isolated per caller',
+    );
+  });
+
+  it('createEmployee falls back to values:append when _Config is missing from tabMap', async () => {
+    const writes = [];
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && u.includes('_Config!A%3AE')) {
+        return jsonResponse({
+          values: [['tabName', 'displayName', 'active', 'color', 'sortOrder']],
+        });
+      }
+      if (method === 'GET' && u.includes('fields=sheets')) {
+        return jsonResponse({ sheets: [] });
+      }
+      if (method === 'POST' && u.includes(':batchUpdate')) {
+        const { requests } = JSON.parse(init.body);
+        assert.equal(requests.length, 2, 'without _Config sheetId, batchUpdate only creates tab + header');
+        writes.push('batchUpdate');
+        return jsonResponse({
+          replies: [{ addSheet: { properties: { sheetId: 101, title: 'carol' } } }, {}],
+        });
+      }
+      if (method === 'POST' && u.includes('_Config!A%3AE:append')) {
+        const body = JSON.parse(init.body);
+        assert.deepEqual(body.values, [['carol', 'Carol', 'FALSE', '#0f0', '5']]);
+        writes.push('_Config:append');
+        return jsonResponse({});
+      }
+      throw new Error(`Unexpected request: ${method} ${u}`);
+    };
+
+    const created = await createEmployee(
+      SHEET_ID,
+      { tabName: 'carol', displayName: 'Carol', active: false, color: '#0f0', sortOrder: 5 },
+      TOKEN,
+    );
+    assert.deepEqual(created, {
+      tabName: 'carol',
+      displayName: 'Carol',
+      active: false,
+      color: '#0f0',
+      sortOrder: 5,
+    });
+    assert.deepEqual(writes, ['batchUpdate', '_Config:append']);
   });
 
   it('upsertSlots waits for every write before it reports a failure', async () => {
@@ -488,7 +552,7 @@ describe('Solution 2: Tab metadata cache and parallelized Sheets requests', () =
     assert.equal(sent.length, 1);
   });
 
-  it('renameEmployee runs in 3 waves, preserves displayName if omitted, and supports repair mode & error paths', async () => {
+  it('renameEmployee folds _Config updateCells into one batchUpdate (2 waves), updates tabs cache, and supports repair mode, fallback, & error paths', async () => {
     const wave1Gate = createDeferred();
     let wave1Active = 0;
     let maxWave1 = 0;
@@ -521,13 +585,30 @@ describe('Solution 2: Tab metadata cache and parallelized Sheets requests', () =
       }
       if (method === 'POST' && u.includes(':batchUpdate')) {
         const body = JSON.parse(init.body);
-        assert.equal(body.requests[0].updateSheetProperties.properties.sheetId, 55);
-        assert.equal(body.requests[0].updateSheetProperties.properties.title, 'alice-new');
-        return jsonResponse({});
-      }
-      if (method === 'PUT' && u.includes('_Config!A2%3AE2')) {
-        const body = JSON.parse(init.body);
-        assert.deepEqual(body.values, [['alice-new', 'Alice Original', 'TRUE', '#123', '2']]);
+        assert.equal(body.requests.length, 2, 'batchUpdate must fold updateSheetProperties and _Config updateCells');
+        assert.deepEqual(body.requests[0], {
+          updateSheetProperties: {
+            properties: { sheetId: 55, title: 'alice-new' },
+            fields: 'title',
+          },
+        });
+        assert.deepEqual(body.requests[1], {
+          updateCells: {
+            start: { sheetId: 0, rowIndex: 1, columnIndex: 0 },
+            rows: [
+              {
+                values: [
+                  { userEnteredValue: { stringValue: 'alice-new' } },
+                  { userEnteredValue: { stringValue: 'Alice Original' } },
+                  { userEnteredValue: { boolValue: true } },
+                  { userEnteredValue: { stringValue: '#123' } },
+                  { userEnteredValue: { numberValue: 2 } },
+                ],
+              },
+            ],
+            fields: 'userEnteredValue',
+          },
+        });
         return jsonResponse({});
       }
       throw new Error(`Unexpected request: ${method} ${u}`);
@@ -542,13 +623,60 @@ describe('Solution 2: Tab metadata cache and parallelized Sheets requests', () =
       sortOrder: 2,
     });
     assert.equal(maxWave1, 2, '_Config and fresh metadata reads must run in parallel');
-    assert.equal(callOrder.length, 4, 'renameEmployee must issue 4 total requests across 3 waves');
-    assert.ok(callOrder[2].includes(':batchUpdate'), 'updateSheetProperties must happen in wave 2');
-    assert.ok(callOrder[3].includes('PUT'), 'PUT _Config must happen in wave 3 after tab rename');
+    assert.equal(callOrder.length, 3, 'renameEmployee must issue 3 total requests across 2 waves');
+    assert.ok(callOrder[2].includes(':batchUpdate'), 'folded batchUpdate must happen in wave 2');
+    const cachedTabs = _internal.readCache.get(_internal.callerKey(TOKEN, 'tabs', SHEET_ID)).value;
+    assert.equal(cachedTabs.has('alice'), false, 'old tabName must be removed from caller tabs cache');
+    assert.equal(cachedTabs.get('alice-new'), 55, 'new tabName must be mapped in caller tabs cache');
+    assert.equal(
+      _internal.readCache.has(_internal.callerKey('other-token', 'tabs', SHEET_ID)),
+      false,
+      'tabs metadata cache must stay isolated per caller',
+    );
+
+    // Fallback when _Config is missing from tabMap: sends 1-request batchUpdate then PUT _Config
+    _internal.resetCache();
+    const fallbackOrder = [];
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const method = init?.method ?? 'GET';
+      fallbackOrder.push(`${method} ${u}`);
+      if (u.includes('_Config!A%3AE') && method === 'GET') {
+        return jsonResponse({
+          values: [
+            ['tabName', 'displayName', 'active', 'color', 'sortOrder'],
+            ['alice', 'Alice', 'FALSE', '#abc', '3'],
+          ],
+        });
+      }
+      if (u.includes('fields=sheets')) {
+        return jsonResponse({
+          sheets: [{ properties: { sheetId: 55, title: 'alice' } }],
+        });
+      }
+      if (method === 'POST' && u.includes(':batchUpdate')) {
+        const body = JSON.parse(init.body);
+        assert.equal(body.requests.length, 1);
+        assert.equal(body.requests[0].updateSheetProperties.properties.title, 'alice-fallback');
+        return jsonResponse({});
+      }
+      if (method === 'PUT' && u.includes('_Config!A2%3AE2')) {
+        const body = JSON.parse(init.body);
+        assert.deepEqual(body.values, [['alice-fallback', 'Alice', 'FALSE', '#abc', '3']]);
+        return jsonResponse({});
+      }
+      throw new Error(`Unexpected request: ${method} ${u}`);
+    };
+    const fallbackRes = await renameEmployee(SHEET_ID, 'alice', 'alice-fallback', 'Alice', TOKEN);
+    assert.equal(fallbackRes.tabName, 'alice-fallback');
+    assert.equal(fallbackOrder.length, 4);
+    assert.ok(fallbackOrder[2].includes(':batchUpdate'));
+    assert.ok(fallbackOrder[3].startsWith('PUT'));
 
     // Repair mode: tab already renamed externally to alice-repaired
     _internal.resetCache();
     let repairBatchUpdateCalled = false;
+    let repairPutCalled = false;
     globalThis.fetch = async (url, init) => {
       const u = String(url);
       const method = init?.method ?? 'GET';
@@ -572,12 +700,19 @@ describe('Solution 2: Tab metadata cache and parallelized Sheets requests', () =
         repairBatchUpdateCalled = true;
         return jsonResponse({});
       }
-      return jsonResponse({});
+      if (method === 'PUT' && u.includes('_Config!A2%3AE2')) {
+        repairPutCalled = true;
+        const body = JSON.parse(init.body);
+        assert.deepEqual(body.values, [['alice-repaired', 'Alice', 'TRUE', '', '1']]);
+        return jsonResponse({});
+      }
+      throw new Error(`Unexpected request: ${method} ${u}`);
     };
 
     const repaired = await renameEmployee(SHEET_ID, 'alice', 'alice-repaired', 'Alice', TOKEN);
     assert.equal(repaired.tabName, 'alice-repaired');
     assert.equal(repairBatchUpdateCalled, false, 'repair mode must skip updateSheetProperties');
+    assert.equal(repairPutCalled, true, 'repair mode must update _Config via PUT');
 
     // 409 when both tabs exist
     globalThis.fetch = async (url) => {

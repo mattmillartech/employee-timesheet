@@ -122,7 +122,7 @@ describe('PATCH /api/employees/:tabName rename delegation', () => {
       });
       const configReads = upstreamCalls.filter((c) => c.startsWith('GET') && c.includes('_Config!A%3AE'));
       assert.equal(configReads.length, 1, 'should read _Config!A:E only once (no preflight listEmployees)');
-      assert.equal(upstreamCalls.length, 4, 'total upstream calls should be 4 across 3 waves');
+      assert.equal(upstreamCalls.length, 3, 'total upstream calls should be 3 across 2 waves');
       assert.equal(mutexes.size, 0, 'mutexes map must be empty after request completes');
     } finally {
       await new Promise((resolve) => server.close(resolve));

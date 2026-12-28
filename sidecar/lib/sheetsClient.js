@@ -507,11 +507,22 @@ function readEmployees(rows) {
   return out;
 }
 
+function configRowCells({ tabName, displayName, active, color, sortOrder }) {
+  return [
+    { userEnteredValue: { stringValue: tabName } },
+    { userEnteredValue: { stringValue: displayName } },
+    { userEnteredValue: { boolValue: active } },
+    { userEnteredValue: { stringValue: color } },
+    { userEnteredValue: { numberValue: sortOrder } },
+  ];
+}
+
 /**
  * Create a new employee. Adds a per-employee tab with the canonical header
- * row, then appends a `_Config` row. Validates `tabName` against the same
- * slug rules the frontend uses (lowercase a-z0-9 + hyphens, ≤ 63 chars,
- * starts with alnum) and rejects duplicates.
+ * row and appends a `_Config` row in one `batchUpdate` (falling back to a
+ * separate `:append` if `_Config` is missing from `tabMap`). Validates
+ * `tabName` against the same slug rules the frontend uses (lowercase a-z0-9 +
+ * hyphens, ≤ 63 chars, starts with alnum) and rejects duplicates.
  *
  * Returns the created employee record (incl. resolved sortOrder).
  */
@@ -552,37 +563,46 @@ export async function createEmployee(sheetId, input, token) {
         ? Math.max(...existing.map((e) => e.sortOrder)) + 1
         : 1;
 
-  // 1. The employee's tab with its header row, in one request: a tab without a
-  // header would take its first entry in row 1, which is never read as an entry.
+  // Create the employee's tab with its header row and register in `_Config` in
+  // one atomic batchUpdate whenever `_Config`'s numeric sheetId is known.
   const usedIds = new Set(tabMap.values());
   let newSheetId;
   do {
     newSheetId = 1 + Math.floor(Math.random() * 2_000_000_000);
   } while (usedIds.has(newSheetId));
+  const configSheetId = tabMap.get(CONFIG_TAB);
+  const requests = [
+    {
+      addSheet: {
+        properties: {
+          sheetId: newSheetId,
+          title: tabName,
+          gridProperties: { rowCount: 1000, columnCount: EMPLOYEE_HEADER.length },
+        },
+      },
+    },
+    {
+      updateCells: {
+        start: { sheetId: newSheetId, rowIndex: 0, columnIndex: 0 },
+        rows: [
+          { values: EMPLOYEE_HEADER.map((h) => ({ userEnteredValue: { stringValue: h } })) },
+        ],
+        fields: 'userEnteredValue',
+      },
+    },
+  ];
+  if (configSheetId !== undefined) {
+    requests.push({
+      appendCells: {
+        sheetId: configSheetId,
+        rows: [{ values: configRowCells({ tabName, displayName, active, color, sortOrder }) }],
+        fields: 'userEnteredValue',
+      },
+    });
+  }
   const addRes = await sheetsFetch(`${SHEETS_API_BASE}/${sheetId}:batchUpdate`, token, {
     method: 'POST',
-    body: JSON.stringify({
-      requests: [
-        {
-          addSheet: {
-            properties: {
-              sheetId: newSheetId,
-              title: tabName,
-              gridProperties: { rowCount: 1000, columnCount: EMPLOYEE_HEADER.length },
-            },
-          },
-        },
-        {
-          updateCells: {
-            start: { sheetId: newSheetId, rowIndex: 0, columnIndex: 0 },
-            rows: [
-              { values: EMPLOYEE_HEADER.map((h) => ({ userEnteredValue: { stringValue: h } })) },
-            ],
-            fields: 'userEnteredValue',
-          },
-        },
-      ],
-    }),
+    body: JSON.stringify({ requests }),
   });
 
   const tabsKey = cacheKey('tabs', sheetId);
@@ -594,17 +614,19 @@ export async function createEmployee(sheetId, input, token) {
     setCached(callerKey(token, 'tabs', sheetId), updatedMap);
   }
 
-  // 2. Register the employee in `_Config`.
-  await sheetsFetch(
-    `${SHEETS_API_BASE}/${sheetId}/values/${encodeRange(CONFIG_TAB, 'A:E')}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
-    token,
-    {
-      method: 'POST',
-      body: JSON.stringify({
-        values: [[tabName, displayName, active ? 'TRUE' : 'FALSE', color, String(sortOrder)]],
-      }),
-    },
-  );
+  // Fallback when `_Config` was absent from tabMap so registration is never skipped.
+  if (configSheetId === undefined) {
+    await sheetsFetch(
+      `${SHEETS_API_BASE}/${sheetId}/values/${encodeRange(CONFIG_TAB, 'A:E')}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`,
+      token,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          values: [[tabName, displayName, active ? 'TRUE' : 'FALSE', color, String(sortOrder)]],
+        }),
+      },
+    );
+  }
 
   bustCache(cacheKey('employees', sheetId));
   return { tabName, displayName, active, color, sortOrder };
@@ -690,25 +712,6 @@ export async function reorderEmployees(sheetId, orderedTabNames, token) {
 }
 
 /**
- * Rename the title of a sheet tab by its numeric sheetId (internal helper).
- */
-async function renameSheetTabById(sheetId, numericSheetId, newTitle, token) {
-  await sheetsFetch(`${SHEETS_API_BASE}/${sheetId}:batchUpdate`, token, {
-    method: 'POST',
-    body: JSON.stringify({
-      requests: [
-        {
-          updateSheetProperties: {
-            properties: { sheetId: numericSheetId, title: newTitle },
-            fields: 'title',
-          },
-        },
-      ],
-    }),
-  });
-}
-
-/**
  * Rename employee (change tabName slug and/or displayName).
  * Mirrors the frontend sheetsApi.ts renameEmployee.
  * Supports "repair" when tab was manually renamed outside the app.
@@ -753,6 +756,14 @@ export async function renameEmployee(sheetId, oldTabName, newTabName, newDisplay
     throw new SheetsError(409, `Employee already exists: ${trimmedNewTab}`);
   }
 
+  const active = patch.active !== undefined ? Boolean(patch.active) : found.active;
+  const color = patch.color !== undefined ? String(patch.color) : found.color;
+  const sortOrder =
+    patch.sortOrder !== undefined && Number.isFinite(Number(patch.sortOrder))
+      ? Number(patch.sortOrder)
+      : found.sortOrder;
+
+  let configUpdated = false;
   if (isTabRename) {
     const hasOld = tabMap.has(oldTabName);
     const hasNew = tabMap.has(trimmedNewTab);
@@ -770,41 +781,69 @@ export async function renameEmployee(sheetId, oldTabName, newTabName, newDisplay
       // repair mode: tab title already updated outside, just fix _Config
     } else if (hasOld && !hasNew) {
       const numericSheetId = tabMap.get(oldTabName);
-      await renameSheetTabById(sheetId, numericSheetId, trimmedNewTab, token);
+      const configSheetId = tabMap.get(CONFIG_TAB);
+      const requests = [
+        {
+          updateSheetProperties: {
+            properties: { sheetId: numericSheetId, title: trimmedNewTab },
+            fields: 'title',
+          },
+        },
+      ];
+      if (configSheetId !== undefined) {
+        requests.push({
+          updateCells: {
+            start: { sheetId: configSheetId, rowIndex: found.rowIndex - 1, columnIndex: 0 },
+            rows: [
+              {
+                values: configRowCells({
+                  tabName: trimmedNewTab,
+                  displayName: trimmedDisplay,
+                  active,
+                  color,
+                  sortOrder,
+                }),
+              },
+            ],
+            fields: 'userEnteredValue',
+          },
+        });
+      }
+      await sheetsFetch(`${SHEETS_API_BASE}/${sheetId}:batchUpdate`, token, {
+        method: 'POST',
+        body: JSON.stringify({ requests }),
+      });
       const tabsKey = cacheKey('tabs', sheetId);
       bustCache(tabsKey);
       const updatedMap = new Map(tabMap);
       updatedMap.delete(oldTabName);
       updatedMap.set(trimmedNewTab, numericSheetId);
       setCached(callerKey(token, 'tabs', sheetId), updatedMap);
+      if (configSheetId !== undefined) {
+        configUpdated = true;
+      }
     }
   }
 
-  const active = patch.active !== undefined ? Boolean(patch.active) : found.active;
-  const color = patch.color !== undefined ? String(patch.color) : found.color;
-  const sortOrder =
-    patch.sortOrder !== undefined && Number.isFinite(Number(patch.sortOrder))
-      ? Number(patch.sortOrder)
-      : found.sortOrder;
-
-  // Update _Config row strictly after updateSheetProperties so a failed tab
-  // rename never writes a broken tab name to _Config.
-  await sheetsFetch(
-    `${SHEETS_API_BASE}/${sheetId}/values/${encodeRange(CONFIG_TAB, `A${found.rowIndex}:E${found.rowIndex}`)}?valueInputOption=USER_ENTERED`,
-    token,
-    {
-      method: 'PUT',
-      body: JSON.stringify({
-        values: [[
-          trimmedNewTab,
-          trimmedDisplay,
-          active ? 'TRUE' : 'FALSE',
-          color,
-          String(sortOrder),
-        ]],
-      }),
-    },
-  );
+  // Repair mode, non-rename edits, or fallback when `_Config` is absent from tabMap.
+  if (!configUpdated) {
+    await sheetsFetch(
+      `${SHEETS_API_BASE}/${sheetId}/values/${encodeRange(CONFIG_TAB, `A${found.rowIndex}:E${found.rowIndex}`)}?valueInputOption=USER_ENTERED`,
+      token,
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          values: [[
+            trimmedNewTab,
+            trimmedDisplay,
+            active ? 'TRUE' : 'FALSE',
+            color,
+            String(sortOrder),
+          ]],
+        }),
+      },
+    );
+  }
 
   bustCache(cacheKey('employees', sheetId));
   bustTabCache(sheetId, oldTabName);
