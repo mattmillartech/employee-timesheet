@@ -17,6 +17,7 @@ import {
   TOKEN_PROACTIVE_REFRESH_MS,
 } from '@/lib/constants';
 import { fetchUserInfo } from '@/lib/sheetsApi';
+import { SESSION_EXPIRED_MESSAGE, translateError } from '@/lib/errorMessages';
 
 export type AuthStatus =
   | 'bootstrapping'
@@ -260,7 +261,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
           status: 'error',
           email: null,
           expiresAt: null,
-          error: err instanceof Error ? err.message : String(err),
+          error: translateError(err, 'auth'),
         });
       }
     })();
@@ -302,6 +303,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
         // sign-out + sign-in workaround, just automatic. Without this, every
         // page surfaces an opaque "Failed to open popup window" error from
         // SheetContext until the user signs out manually.
+        translateError(err, 'auth');
         tokenRef.current = null;
         tokenExpiresAtRef.current = null;
         emailRef.current = null;
@@ -310,7 +312,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
           status: 'signed-out',
           email: null,
           expiresAt: null,
-          error: 'Your session expired. Please sign in again.',
+          error: SESSION_EXPIRED_MESSAGE,
         });
         throw err instanceof Error ? err : new Error(String(err));
       }

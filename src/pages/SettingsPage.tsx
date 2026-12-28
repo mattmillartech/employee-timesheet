@@ -14,6 +14,8 @@ import {
   updateConfigOrder,
   updateEmployee,
 } from '@/lib/sheetsApi';
+import { translateError } from '@/lib/errorMessages';
+import { UI_COPY } from '@/lib/uiCopy';
 import type { Employee } from '@/types';
 
 const COMMON_TIMEZONES = [
@@ -57,7 +59,7 @@ export function SettingsPage(): JSX.Element {
       await run((t) => initOrRebuildDashboardTab(sheetId, activeList, t));
     } catch (err) {
       toast.warning(
-        `Dashboard sync failed (employees saved): ${err instanceof Error ? err.message : String(err)}`,
+        `Employees were saved, but the summary sheet couldn't be updated. ${translateError(err, 'sheet')}`,
       );
     }
   };
@@ -105,31 +107,39 @@ export function SettingsPage(): JSX.Element {
   };
 
   const handleReorder = async (orderedTabNames: string[]): Promise<void> => {
-    await run((t) => updateConfigOrder(sheetId, orderedTabNames, t));
-    await refreshEmployees();
-    await syncDashboardTab(
-      orderedTabNames
-        .map((tab, i) => {
-          const found = employees.find((e) => e.tabName === tab);
-          if (!found) return null;
-          return { ...found, sortOrder: i + 1 };
-        })
-        .filter((e): e is Employee => e !== null && e.active),
-    );
+    try {
+      await run((t) => updateConfigOrder(sheetId, orderedTabNames, t));
+      await refreshEmployees();
+      await syncDashboardTab(
+        orderedTabNames
+          .map((tab, i) => {
+            const found = employees.find((e) => e.tabName === tab);
+            if (!found) return null;
+            return { ...found, sortOrder: i + 1 };
+          })
+          .filter((e): e is Employee => e !== null && e.active),
+      );
+    } catch (err) {
+      toast.error(translateError(err, 'sheet'));
+    }
   };
 
   const handleToggleActive = async (tabName: string, nextActive: boolean): Promise<void> => {
     const target = employees.find((e) => e.tabName === tabName);
     if (!target) return;
     const updated: Employee = { ...target, active: nextActive };
-    await run((t) => updateEmployee(sheetId, updated, t));
-    toast.success(nextActive ? `${target.displayName} active` : `${target.displayName} hidden`);
-    await refreshEmployees();
-    await syncDashboardTab(
-      employees
-        .map((e) => (e.tabName === tabName ? updated : e))
-        .filter((e) => e.active),
-    );
+    try {
+      await run((t) => updateEmployee(sheetId, updated, t));
+      toast.success(nextActive ? `${target.displayName} active` : `${target.displayName} hidden`);
+      await refreshEmployees();
+      await syncDashboardTab(
+        employees
+          .map((e) => (e.tabName === tabName ? updated : e))
+          .filter((e) => e.active),
+      );
+    } catch (err) {
+      toast.error(translateError(err, 'sheet'));
+    }
   };
 
   const handleTimezoneChange = async (tz: string): Promise<void> => {
@@ -137,8 +147,18 @@ export function SettingsPage(): JSX.Element {
     try {
       await setTimezone(tz);
       toast.success(`Timezone set to ${tz}`);
+    } catch (err) {
+      toast.error(translateError(err, 'sheet'));
     } finally {
       setSavingTz(false);
+    }
+  };
+
+  const handleDisplayModeChange = async (mode: '24h' | '12h'): Promise<void> => {
+    try {
+      await setDisplayMode(mode);
+    } catch (err) {
+      toast.error(translateError(err, 'sheet'));
     }
   };
 
@@ -146,9 +166,9 @@ export function SettingsPage(): JSX.Element {
     setDashboardBusy(true);
     try {
       await run((t) => initOrRebuildDashboardTab(sheetId, employees.filter((e) => e.active), t));
-      toast.success('Dashboard tab initialized in the Google Sheet.');
+      toast.success(UI_COPY.syncSummary.successToast);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(translateError(err, 'sheet'));
     } finally {
       setDashboardBusy(false);
     }
@@ -166,7 +186,7 @@ export function SettingsPage(): JSX.Element {
       setSheetIdDraft(newId);
       toast.success('New sheet created and now active.');
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(translateError(err, 'sheet'));
     } finally {
       setCreatingSheet(false);
     }
@@ -177,7 +197,7 @@ export function SettingsPage(): JSX.Element {
       <header>
         <h2 className="text-xl font-semibold">Settings</h2>
         <p className="text-muted text-sm">
-          Employees, Google Sheet wiring, and per-app preferences.
+          Manage employees, your connected Google Sheet, and display preferences.
         </p>
       </header>
 
@@ -192,12 +212,13 @@ export function SettingsPage(): JSX.Element {
         />
       </div>
 
-      {/* Google Sheet wiring */}
+      {/* Google Sheet */}
       <div className="rounded-xl border border-border bg-surface p-5 space-y-4">
         <div>
           <h3 className="font-medium">Google Sheet</h3>
           <p className="text-xs text-muted">
-            Each signed-in account has its own sheet. Switch sheets by pasting a different ID or create a fresh one.
+            Your selected Google Sheet syncs automatically across devices using your Google Drive.
+            Switch sheets by pasting a different sheet ID or create a new one.
           </p>
         </div>
 
@@ -223,7 +244,7 @@ export function SettingsPage(): JSX.Element {
 
         <div className="space-y-2">
           <label className="text-sm font-medium" htmlFor="sheet-id">
-            Switch to a different sheet (paste ID)
+            Switch to a different sheet
           </label>
           <div className="flex gap-2">
             <input
@@ -232,7 +253,7 @@ export function SettingsPage(): JSX.Element {
               value={sheetIdDraft}
               onChange={(e) => setSheetIdDraft(e.target.value)}
               className="flex-1 rounded-md border border-border bg-surface-2 px-3 py-2 font-mono text-sm"
-              placeholder="opaque ID from the sheet URL"
+              placeholder="Paste the ID from the Google Sheet URL"
             />
             <button
               type="button"
@@ -244,8 +265,8 @@ export function SettingsPage(): JSX.Element {
             </button>
           </div>
           <p className="text-xs text-muted">
-            The sheet must already be accessible by {email ?? 'the signed-in account'}.
-            Stored per-account in localStorage.
+            The sheet must be shared with {email ?? 'your Google account'}. Your selection syncs
+            across devices through your Google Drive.
           </p>
         </div>
 
@@ -263,10 +284,11 @@ export function SettingsPage(): JSX.Element {
             type="button"
             onClick={() => void handleInitDashboard()}
             disabled={dashboardBusy}
+            title={UI_COPY.syncSummary.tooltip}
             className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface-2 px-3 py-1.5 text-sm hover:bg-border disabled:opacity-60"
           >
             <FileSpreadsheet className="w-4 h-4" aria-hidden />
-            <span>{dashboardBusy ? 'Building…' : 'Initialize / rebuild Dashboard tab'}</span>
+            <span>{dashboardBusy ? UI_COPY.syncSummary.busyLabel : UI_COPY.syncSummary.label}</span>
           </button>
         </div>
       </div>
@@ -296,8 +318,8 @@ export function SettingsPage(): JSX.Element {
             ) : null}
           </select>
           <p className="text-xs text-muted">
-            Determines what counts as &ldquo;today&rdquo; for default day selection. Stored in
-            the <code>_Settings</code> tab of the sheet so it syncs across devices.
+            Determines what counts as &ldquo;today&rdquo; for default day selection. Saved in your
+            connected Google Sheet so it stays in sync across devices.
           </p>
         </div>
 
@@ -308,7 +330,7 @@ export function SettingsPage(): JSX.Element {
               <button
                 key={mode}
                 type="button"
-                onClick={() => void setDisplayMode(mode)}
+                onClick={() => void handleDisplayModeChange(mode)}
                 className={`px-4 py-2 text-sm ${
                   settings.displayMode === mode
                     ? 'bg-primary text-primary-fg'
@@ -321,7 +343,7 @@ export function SettingsPage(): JSX.Element {
             ))}
           </div>
           <p className="text-xs text-muted">
-            Storage is always 24h — this toggle only changes how times render in the UI.
+            Only changes how times are displayed in the app.
           </p>
         </div>
       </div>

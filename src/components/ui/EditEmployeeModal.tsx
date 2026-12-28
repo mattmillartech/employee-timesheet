@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type JSX } from 'react';
-import { X } from 'lucide-react';
+import { ChevronDown, ChevronRight, X } from 'lucide-react';
 import { slugify } from '@/lib/slugify';
+import { translateError } from '@/lib/errorMessages';
+import { UI_COPY } from '@/lib/uiCopy';
 import type { Employee } from '@/types';
 
 export type EditEmployeeModalProps = {
@@ -21,6 +23,7 @@ export function EditEmployeeModal({
   const [displayName, setDisplayName] = useState('');
   const [tabName, setTabName] = useState('');
   const [tabNameManuallyEdited, setTabNameManuallyEdited] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const displayRef = useRef<HTMLInputElement>(null);
@@ -30,6 +33,7 @@ export function EditEmployeeModal({
       setDisplayName(employee.displayName);
       setTabName(employee.tabName);
       setTabNameManuallyEdited(false);
+      setShowAdvanced(false);
       setError(null);
       setSubmitting(false);
       setTimeout(() => displayRef.current?.focus(), 50);
@@ -73,7 +77,7 @@ export function EditEmployeeModal({
       await onSave(employee.tabName, effectiveTab, displayName.trim());
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(translateError(err, 'employee'));
       setSubmitting(false);
     }
   };
@@ -95,7 +99,7 @@ export function EditEmployeeModal({
               Edit Employee
             </h2>
             <p className="text-sm text-muted">
-              Update display name and/or the Google Sheet tab identifier.
+              Update this employee&apos;s display name.
             </p>
           </div>
           <button
@@ -127,43 +131,62 @@ export function EditEmployeeModal({
                   onClose();
                 }
               }}
-              placeholder="e.g. Jocelyn Vander Tuin"
+              placeholder={UI_COPY.employee.placeholder}
               className="w-full rounded-md border border-border bg-surface-2 px-3 py-2 text-sm"
             />
-          </div>
-
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <label className="text-sm font-medium" htmlFor="edit-tab-name">
-                Sheet tab name (slug)
-              </label>
-              <button
-                type="button"
-                onClick={applySuggested}
-                className="text-xs text-primary hover:underline"
-              >
-                Use suggested
-              </button>
-            </div>
-            <input
-              id="edit-tab-name"
-              type="text"
-              value={tabName}
-              onChange={(e) => handleTabChange(e.target.value)}
-              className="w-full rounded-md border border-border bg-surface-2 px-3 py-2 font-mono text-sm"
-            />
-            <p className="text-xs text-muted">
-              Must be unique, lowercase letters, numbers, and hyphens. Changing this renames the tab in the Google Sheet.
-            </p>
-            {suggestedTab && suggestedTab !== tabName && !tabNameManuallyEdited && (
-              <p className="text-xs text-muted">
-                Suggested from display: <code className="font-mono">{suggestedTab}</code>
-              </p>
-            )}
             {collision ? (
               <p className="text-xs text-danger">
-                Another employee already uses this tab name.
+                {UI_COPY.employee.duplicateNameError}
               </p>
+            ) : null}
+          </div>
+
+          <div className="pt-1">
+            <button
+              type="button"
+              onClick={() => setShowAdvanced((prev) => !prev)}
+              aria-expanded={showAdvanced}
+              className="inline-flex items-center gap-1 text-xs font-medium text-muted hover:text-fg"
+            >
+              {showAdvanced ? (
+                <ChevronDown className="w-3.5 h-3.5" aria-hidden />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5" aria-hidden />
+              )}
+              <span>Advanced</span>
+            </button>
+
+            {showAdvanced ? (
+              <div className="mt-2 space-y-2 rounded-md border border-border bg-surface-2/50 p-3">
+                <div className="flex items-center justify-between">
+                  <label className="text-sm font-medium" htmlFor="edit-tab-name">
+                    Google Sheet tab name
+                  </label>
+                  <button
+                    type="button"
+                    onClick={applySuggested}
+                    className="text-xs text-primary hover:underline"
+                  >
+                    Use suggested
+                  </button>
+                </div>
+                <input
+                  id="edit-tab-name"
+                  type="text"
+                  value={tabName}
+                  onChange={(e) => handleTabChange(e.target.value)}
+                  className="w-full rounded-md border border-border bg-surface-2 px-3 py-2 font-mono text-sm"
+                />
+                <p className="text-xs text-muted">
+                  Must be unique and use lowercase letters, numbers, and hyphens. Changing this
+                  renames the tab in your Google Sheet.
+                </p>
+                {suggestedTab && suggestedTab !== tabName && !tabNameManuallyEdited && (
+                  <p className="text-xs text-muted">
+                    Suggested from display name: <code className="font-mono">{suggestedTab}</code>
+                  </p>
+                )}
+              </div>
             ) : null}
           </div>
         </div>

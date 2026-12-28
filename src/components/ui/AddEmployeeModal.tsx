@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type JSX } from 'react';
 import { X } from 'lucide-react';
 import { slugify } from '@/lib/slugify';
+import { translateError } from '@/lib/errorMessages';
+import { UI_COPY } from '@/lib/uiCopy';
 import type { Employee } from '@/types';
 
 export type AddEmployeeModalProps = {
@@ -45,7 +47,7 @@ export function AddEmployeeModal({
       await onCreate({ displayName: displayName.trim(), tabName });
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(translateError(err, 'employee'));
       setSubmitting(false);
     }
   };
@@ -67,7 +69,7 @@ export function AddEmployeeModal({
               Add Employee
             </h2>
             <p className="text-sm text-muted">
-              Creates a new tab in the Google Sheet with the standard columns.
+              Adds a new employee to your timesheet.
             </p>
           </div>
           <button
@@ -98,16 +100,12 @@ export function AddEmployeeModal({
                 onClose();
               }
             }}
-            placeholder="e.g. Jane Smith"
+            placeholder={UI_COPY.employee.placeholder}
             className="w-full rounded-md border border-border bg-surface-2 px-3 py-2 text-sm"
           />
-          <p className="text-xs text-muted">
-            Sheet tab name:{' '}
-            <code className="font-mono">{tabName || '(type a name…)'}</code>
-          </p>
           {collision ? (
             <p className="text-xs text-danger">
-              An employee with that slug already exists. Try a distinct display name.
+              {UI_COPY.employee.duplicateNameError}
             </p>
           ) : null}
         </div>

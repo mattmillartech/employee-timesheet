@@ -14,6 +14,8 @@ import {
   readEmployeeSlotsBatch,
 } from '@/lib/sheetsApi';
 import { nowInTimezone, shiftRange } from '@/lib/dateUtils';
+import { translateError } from '@/lib/errorMessages';
+import { UI_COPY } from '@/lib/uiCopy';
 import type { DashboardScope, RangeKind, Slot } from '@/types';
 
 export function DashboardPage(): JSX.Element {
@@ -74,7 +76,7 @@ export function DashboardPage(): JSX.Element {
         setWithoutTab(employeesToLoad.filter((e) => !map.has(e.tabName)).map((e) => e.displayName));
         setHasLoaded(true);
       } catch (err) {
-        if (isLatest()) setLoadError(err instanceof Error ? err.message : String(err));
+        if (isLatest()) setLoadError(translateError(err, 'sheet'));
       } finally {
         if (isLatest()) setLoading(false);
       }
@@ -113,9 +115,9 @@ export function DashboardPage(): JSX.Element {
     setSyncing(true);
     try {
       await run((t) => initOrRebuildDashboardTab(sheetId, activeEmployees, t));
-      toast.success('Dashboard tab rebuilt in the Google Sheet.');
+      toast.success(UI_COPY.syncSummary.successToast);
     } catch (err) {
-      toast.error(`Sync failed: ${err instanceof Error ? err.message : String(err)}`);
+      toast.error(translateError(err, 'sheet'));
     } finally {
       setSyncing(false);
     }
@@ -164,10 +166,10 @@ export function DashboardPage(): JSX.Element {
             onClick={() => void handleSyncToSheet()}
             disabled={syncing}
             className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-3 py-1.5 text-sm hover:bg-surface-2 disabled:opacity-60 no-print"
-            title="Rebuild the Dashboard tab in the Google Sheet"
+            title={UI_COPY.syncSummary.tooltip}
           >
             <FileSpreadsheet className="w-4 h-4" aria-hidden />
-            <span>{syncing ? 'Syncing…' : 'Sync to sheet'}</span>
+            <span>{syncing ? UI_COPY.syncSummary.busyLabel : UI_COPY.syncSummary.label}</span>
           </button>
           <button
             type="button"

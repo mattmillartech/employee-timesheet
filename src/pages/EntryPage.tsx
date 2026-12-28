@@ -22,6 +22,7 @@ import { calculateHours, formatHours, isValidHHMM } from '@/lib/timeUtils';
 import { EMPLOYEE_RANGE } from '@/lib/constants';
 import { tabQueueKey, TabWriteQueue } from '@/lib/tabWriteQueue';
 import { joinEdit, mergeSlots, sameEntry, slotKey } from '@/lib/slotMerge';
+import { translateError, UserFacingError } from '@/lib/errorMessages';
 import type { Slot, SlotType } from '@/types';
 
 type PendingState = { saving?: boolean; error?: string | null };
@@ -246,7 +247,7 @@ export function EntryPage(): JSX.Element {
         }
       });
     } catch (err) {
-      if (isCurrent()) setLoadError(err instanceof Error ? err.message : String(err));
+      if (isCurrent()) setLoadError(translateError(err, 'sheet'));
     } finally {
       if (isCurrent()) setLoading(false);
     }
@@ -470,14 +471,16 @@ export function EntryPage(): JSX.Element {
       const key = entryKey(list, slotId);
       const slot = await lookUp(forTab, list, slotId);
       if (!slot) {
-        throw new Error('this entry is no longer in the sheet. The list now shows what is there.');
+        throw new UserFacingError(
+          'this entry is no longer in the sheet. The list now shows what is there.',
+        );
       }
       const base = slot.rowIndex === undefined ? undefined : baseRef.current.get(key);
       const twin = (listsRef.current.get(list) ?? []).some(
         (s) => s.slotId !== slotId && s.rowIndex !== undefined && slotKey(s) === slotKey(slot),
       );
       if (twin && (!base || slotKey(base) !== slotKey(slot))) {
-        throw new Error(
+        throw new UserFacingError(
           `there is already a ${slot.slotType} entry at ${slot.start} on this day. Change that one instead.`,
         );
       }
@@ -566,7 +569,7 @@ export function EntryPage(): JSX.Element {
           failedRef.current.delete(key);
           if (onScreen()) clearPending(slotId);
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
+          const msg = translateError(err, 'sheet');
           if (findSlot(list, slotId)) {
             failedRef.current.set(key, msg);
             if (onScreen()) markPending(slotId, { saving: false, error: msg });
@@ -622,7 +625,7 @@ export function EntryPage(): JSX.Element {
           for (const ref of [baseRef, triedRef, sentRef, failedRef]) ref.current.delete(key);
           if (onScreen()) clearPending(slotId);
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
+          const msg = translateError(err, 'sheet');
           if (onScreen()) markPending(slotId, { saving: false, error: msg });
           toast.error(`Delete failed: ${msg}`);
         }

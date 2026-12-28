@@ -27,6 +27,7 @@ import {
   writeAppSetting,
 } from '@/lib/sheetsApi';
 import { listAppTimesheets, readAppPrefs, writeAppPrefs } from '@/lib/driveApi';
+import { translateError } from '@/lib/errorMessages';
 import type { AppSettings, DisplayMode, Employee } from '@/types';
 
 type Status = 'idle' | 'loading' | 'provisioning' | 'ready' | 'error';
@@ -145,7 +146,7 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
       latestRequestedSheetIdRef.current = null;
       loadedRef.current = null;
       setStatus('error');
-      setError('No sheet ID configured.');
+      setError('No Google Sheet is connected yet. Open Settings to connect or create one.');
       return;
     }
     if (loadedRef.current === id) {
@@ -186,7 +187,7 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
       }
       if (latestRequestedSheetIdRef.current !== id) return;
       setStatus('error');
-      setError(lastErr instanceof Error ? lastErr.message : String(lastErr));
+      setError(translateError(lastErr, 'sheet'));
     })().finally(() => {
       if (inFlightLoadRef.current?.promise === loadPromise) {
         inFlightLoadRef.current = null;
@@ -344,11 +345,7 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
       } catch (err) {
         if (cancelled) return;
         setStatus('error');
-        setError(
-          err instanceof Error
-            ? `Couldn't find or create a sheet: ${err.message}`
-            : String(err),
-        );
+        setError(translateError(err, 'sheet'));
       }
     })();
     return () => {

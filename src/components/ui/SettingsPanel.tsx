@@ -72,7 +72,7 @@ export function SettingsPanel({
         <div>
           <h3 className="font-medium">Employees</h3>
           <p className="text-xs text-muted">
-            Drag to reorder. Hide to remove from the Entry dropdown — the employee's tab data is preserved.
+            Drag to reorder. Hide an employee to remove them from time entry without deleting their saved hours.
           </p>
         </div>
         <button
@@ -150,12 +150,11 @@ function SortableRow({
       </button>
       <div className="flex-1 min-w-0">
         <div className="font-medium truncate">{employee.displayName}</div>
-        <div className="text-xs text-muted font-mono truncate">{employee.tabName}</div>
       </div>
       <button
         type="button"
         onClick={onEdit}
-        title="Edit name / rename tab"
+        title="Edit employee"
         className="p-2 rounded-md border border-border bg-surface-2 hover:bg-border text-muted"
         aria-label={`Edit ${employee.displayName}`}
       >
