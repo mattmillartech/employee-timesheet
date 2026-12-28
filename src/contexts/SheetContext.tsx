@@ -104,6 +104,12 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
   // Tracks the sheetId whose data is currently loaded, so the sheetId-change
   // effect below never redundantly reloads what the bootstrap just loaded.
   const loadedRef = useRef<string | null>(null);
+  // Tracks which account owns the currently loaded sheet data so same-email
+  // in-place re-authentication skips redundant Drive/Sheets reads while an
+  // account switch resets state cleanly.
+  const loadedEmailRef = useRef<string | null>(null);
+  const emailRef = useRef<string | null>(null);
+  emailRef.current = email ? email.toLowerCase() : null;
   // Deduplicates concurrent loadAllFor calls for the same sheetId (e.g. when
   // Drive prefs and the sheetId effect race on a returning-user reload).
   const inFlightLoadRef = useRef<{ sheetId: string; promise: Promise<void> } | null>(null);
@@ -176,6 +182,7 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
           setSettings(appSettings);
           setEmployees(list);
           loadedRef.current = id;
+          loadedEmailRef.current = emailRef.current;
           setStatus('ready');
           return;
         } catch (err) {
@@ -233,14 +240,52 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
   // After 2/3/4 we always write the chosen id to Drive prefs so the next
   // sign-in (here or on any other device) hits step 1 directly.
   useEffect(() => {
+    const normalizedEmail = email ? email.toLowerCase() : null;
+    const isInPlaceReauth =
+      authStatus === 'reauth-required' ||
+      (authStatus === 'signing-in' && normalizedEmail !== null);
+
+    if (isInPlaceReauth) {
+      return;
+    }
+
     if (authStatus !== 'signed-in') {
       setStatus('idle');
+      setError(null);
       setEmployees([]);
+      setSettings({
+        timezone: DEFAULT_TIMEZONE,
+        displayMode: DEFAULT_DISPLAY_MODE,
+      });
+      setSheetIdState(resolveLocalFallback(null));
       prefsFileIdRef.current = null;
       loadedRef.current = null;
+      loadedEmailRef.current = null;
       inFlightLoadRef.current = null;
       latestRequestedSheetIdRef.current = null;
       return;
+    }
+
+    // Recovering from in-place re-authentication for the same account: keep
+    // already-loaded sheet data without issuing extra Drive or Sheets calls.
+    if (loadedRef.current !== null && loadedEmailRef.current === normalizedEmail) {
+      return;
+    }
+
+    // Switching accounts during in-place re-authentication: clear the prior
+    // account's sheet data before discovering and loading the new sheet.
+    if (loadedEmailRef.current !== null && loadedEmailRef.current !== normalizedEmail) {
+      setEmployees([]);
+      setSettings({
+        timezone: DEFAULT_TIMEZONE,
+        displayMode: DEFAULT_DISPLAY_MODE,
+      });
+      setSheetIdState(resolveLocalFallback(normalizedEmail));
+      prefsFileIdRef.current = null;
+      loadedRef.current = null;
+      loadedEmailRef.current = null;
+      inFlightLoadRef.current = null;
+      latestRequestedSheetIdRef.current = null;
     }
     let cancelled = false;
     void (async () => {
