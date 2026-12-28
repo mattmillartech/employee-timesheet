@@ -1,8 +1,9 @@
-import { lazy, Suspense, type JSX } from 'react';
+import { lazy, Suspense, useEffect, type JSX } from 'react';
 import { Routes, Route, Navigate } from 'react-router';
 import { Toaster } from 'sonner';
 import { useAuth } from './contexts/AuthContext';
 import { AppShell } from './components/layout/AppShell';
+import { hasPendingEntryWrites } from './lib/entryDraftStore';
 
 const LoginPage = lazy(() =>
   import('./pages/LoginPage').then((m) => ({ default: m.LoginPage })),
@@ -31,6 +32,16 @@ const routeLoadingFallback = (
 
 export function App(): JSX.Element {
   const { status } = useAuth();
+
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent): void => {
+      if (!hasPendingEntryWrites()) return;
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, []);
 
   if (status === 'bootstrapping') {
     return fullScreenLoadingFallback;

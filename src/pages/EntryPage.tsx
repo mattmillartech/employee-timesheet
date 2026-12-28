@@ -20,7 +20,8 @@ import {
 import { dayAbbrev, formatWeekRange, parseISODate, toISODate } from '@/lib/dateUtils';
 import { calculateHours, formatHours, isValidHHMM } from '@/lib/timeUtils';
 import { EMPLOYEE_RANGE } from '@/lib/constants';
-import { tabQueueKey, TabWriteQueue } from '@/lib/tabWriteQueue';
+import { tabQueueKey } from '@/lib/tabWriteQueue';
+import { entryDraftStore, tabWriteQueue } from '@/lib/entryDraftStore';
 import { joinEdit, mergeSlots, sameEntry, slotKey } from '@/lib/slotMerge';
 import type { Slot, SlotType } from '@/types';
 
@@ -32,10 +33,6 @@ type FocusTarget = { slotId: string; field: 'start' | 'end' };
 function entryKey(list: string, slotId: string): string {
   return `${list}::${slotId}`;
 }
-
-// Shared by every visit to the page, so a reload after coming back waits for
-// writes that are still on their way.
-const tabWriteQueue = new TabWriteQueue();
 
 /** A write that may have reached the sheet although it was reported as failed. */
 function mayHaveLanded(err: unknown): boolean {
@@ -109,34 +106,23 @@ export function EntryPage(): JSX.Element {
   // One list per employee and sheet, named by its key in the write queue.
   const listOnScreenRef = useRef('');
   listOnScreenRef.current = tabQueueKey(sheetId, selectedTab);
-  // The local rows of every employee opened here. This is the source of truth:
-  // queued writes read it when their turn comes, also after a switch to another
-  // employee. `slots` in state is the copy that is on screen.
-  const listsRef = useRef<Map<string, Slot[]>>(new Map());
-  // The maps below are all by entryKey.
-  // Entries with a write in the queue that has not started yet. A later edit
-  // needs no second write: the first one sends the newest values.
-  const queuedRef = useRef<Set<string>>(new Set());
-  // What the sheet held for an entry when this page last looked.
-  const baseRef = useRef<Map<string, Slot>>(new Map());
-  // An update without a clear answer: the row may hold this or what it held before.
-  const triedRef = useRef<Map<string, Slot>>(new Map());
-  // New entries that were sent without a clear answer. They are looked up in the
-  // sheet before they are sent again, so an entry is never added twice.
-  const sentRef = useRef<Map<string, Slot>>(new Map());
-  // Entries whose last save failed, with the reason. Their edit must not be lost.
-  const failedRef = useRef<Map<string, string>>(new Map());
-  const deletedRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const updateSlots = useCallback((list: string, change: (prev: Slot[]) => Slot[]): void => {
-    const next = change(listsRef.current.get(list) ?? []);
-    listsRef.current.set(list, next);
-    if (list === listOnScreenRef.current) setSlots(next);
+    const next = change(entryDraftStore.lists.get(list) ?? []);
+    entryDraftStore.lists.set(list, next);
+    if (mountedRef.current && list === listOnScreenRef.current) setSlots(next);
   }, []);
 
   const findSlot = useCallback(
     (list: string, slotId: string): Slot | undefined =>
-      listsRef.current.get(list)?.find((s) => s.slotId === slotId),
+      entryDraftStore.lists.get(list)?.find((s) => s.slotId === slotId),
     [],
   );
 
@@ -145,17 +131,24 @@ export function EntryPage(): JSX.Element {
     (list: string, fresh: Slot[], editing?: string): void => {
       updateSlots(list, (prev) => {
         const { slots: next, rows } = mergeSlots(prev, fresh, {
-          base: (id) => baseRef.current.get(entryKey(list, id)),
-          tried: (id) => triedRef.current.get(entryKey(list, id)),
+          base: (id) => entryDraftStore.base.get(entryKey(list, id)),
+          tried: (id) => entryDraftStore.tried.get(entryKey(list, id)),
           keepLocal: (id) =>
             id === editing ||
-            queuedRef.current.has(entryKey(list, id)) ||
-            failedRef.current.has(entryKey(list, id)),
-          sent: prev.flatMap((s) => sentRef.current.get(entryKey(list, s.slotId)) ?? []),
+            entryDraftStore.queued.has(entryKey(list, id)) ||
+            entryDraftStore.failed.has(entryKey(list, id)),
+          sent: prev.flatMap((s) => entryDraftStore.sent.get(entryKey(list, s.slotId)) ?? []),
         });
         for (const [id, row] of rows) {
-          baseRef.current.set(entryKey(list, id), row);
-          deletedRef.current.delete(entryKey(list, id)); // put back by someone else
+          entryDraftStore.base.set(entryKey(list, id), row);
+          entryDraftStore.deleted.delete(entryKey(list, id)); // put back by someone else
+        }
+        const surviving = new Set(next.map((s) => entryKey(list, s.slotId)));
+        const prefix = `${list}::`;
+        for (const key of entryDraftStore.failed.keys()) {
+          if (key.startsWith(prefix) && !surviving.has(key)) {
+            entryDraftStore.failed.delete(key);
+          }
         }
         return next;
       });
@@ -219,7 +212,7 @@ export function EntryPage(): JSX.Element {
     const list = tabQueueKey(sheetId, forTab);
     const forEpoch = tabEpochRef.current;
     const isCurrent = (): boolean =>
-      list === listOnScreenRef.current && tabEpochRef.current === forEpoch;
+      mountedRef.current && list === listOnScreenRef.current && tabEpochRef.current === forEpoch;
     setLoading(true);
     setLoadError(null);
     try {
@@ -239,10 +232,10 @@ export function EntryPage(): JSX.Element {
         }
         loadedTabRef.current = forTab;
         takeFresh(list, fresh);
-        // Entries that could not be saved on the last visit say so again.
-        for (const s of listsRef.current.get(list) ?? []) {
-          const error = failedRef.current.get(entryKey(list, s.slotId));
-          if (error) markPending(s.slotId, { saving: false, error });
+        // Entries that could not be saved or deleted on the last visit say so again.
+        for (const s of entryDraftStore.lists.get(list) ?? []) {
+          const failure = entryDraftStore.failed.get(entryKey(list, s.slotId));
+          if (failure) markPending(s.slotId, { saving: false, error: failure.message });
         }
       });
     } catch (err) {
@@ -445,15 +438,15 @@ export function EntryPage(): JSX.Element {
       const rowIndex = findSlot(list, slotId)?.rowIndex;
       if (rowIndex !== undefined) {
         const row = await run((t) => readEmployeeRow(sheetId, forTab, rowIndex, t));
-        const base = baseRef.current.get(key);
-        const tried = triedRef.current.get(key);
+        const base = entryDraftStore.base.get(key);
+        const tried = entryDraftStore.tried.get(key);
         if (row && [base, tried].some((s) => s && slotKey(s) === slotKey(row))) {
           const now = findSlot(list, slotId);
           const joined = now && joinEdit(now, tried && sameEntry(tried, row) ? tried : base, row);
           if (joined && joined !== now) {
             updateSlots(list, (prev) => prev.map((s) => (s === now ? joined : s)));
           }
-          baseRef.current.set(key, row);
+          entryDraftStore.base.set(key, row);
           return findSlot(list, slotId);
         }
       }
@@ -472,8 +465,8 @@ export function EntryPage(): JSX.Element {
       if (!slot) {
         throw new Error('this entry is no longer in the sheet. The list now shows what is there.');
       }
-      const base = slot.rowIndex === undefined ? undefined : baseRef.current.get(key);
-      const twin = (listsRef.current.get(list) ?? []).some(
+      const base = slot.rowIndex === undefined ? undefined : entryDraftStore.base.get(key);
+      const twin = (entryDraftStore.lists.get(list) ?? []).some(
         (s) => s.slotId !== slotId && s.rowIndex !== undefined && slotKey(s) === slotKey(slot),
       );
       if (twin && (!base || slotKey(base) !== slotKey(slot))) {
@@ -493,24 +486,24 @@ export function EntryPage(): JSX.Element {
 
       const rowIndex = slot.rowIndex;
       if (rowIndex !== undefined) {
-        sentRef.current.delete(key);
+        entryDraftStore.sent.delete(key);
         if (base && sameEntry(base, slot)) {
-          triedRef.current.delete(key);
+          entryDraftStore.tried.delete(key);
           return;
         }
-        triedRef.current.set(key, slot);
+        entryDraftStore.tried.set(key, slot);
         await run((t) => updateRow(sheetId, forTab, rowIndex, row, t, `A${rowIndex}:G${rowIndex}`));
-        triedRef.current.delete(key);
-        baseRef.current.set(key, slot);
+        entryDraftStore.tried.delete(key);
+        entryDraftStore.base.set(key, slot);
         return;
       }
 
-      sentRef.current.set(key, slot);
+      entryDraftStore.sent.set(key, slot);
       let added: number | null;
       try {
         added = await run((t) => appendRows(sheetId, forTab, [row], t, EMPLOYEE_RANGE));
       } catch (err) {
-        if (!mayHaveLanded(err)) sentRef.current.delete(key);
+        if (!mayHaveLanded(err)) entryDraftStore.sent.delete(key);
         throw err;
       }
       if (added === null) {
@@ -518,12 +511,12 @@ export function EntryPage(): JSX.Element {
         await lookUp(forTab, list, slotId);
       } else {
         const at = added;
-        baseRef.current.set(key, { ...slot, rowIndex: at });
+        entryDraftStore.base.set(key, { ...slot, rowIndex: at });
         updateSlots(list, (prev) =>
           prev.map((s) => (s.slotId === slotId ? { ...s, rowIndex: at } : s)),
         );
       }
-      sentRef.current.delete(key);
+      entryDraftStore.sent.delete(key);
     },
     [run, sheetId, lookUp, updateSlots],
   );
@@ -537,7 +530,7 @@ export function EntryPage(): JSX.Element {
       if (!forTab || !sheetId) return;
       const list = tabQueueKey(sheetId, forTab);
       const key = entryKey(list, slotId);
-      const onScreen = (): boolean => listOnScreenRef.current === list;
+      const onScreen = (): boolean => mountedRef.current && listOnScreenRef.current === list;
       // New rows (no rowIndex yet) wait for a complete start + end pair before
       // appending. Existing rows always write through, even if one field is
       // still malformed — otherwise a row that landed in the sheet with a
@@ -549,29 +542,29 @@ export function EntryPage(): JSX.Element {
       const asked = findSlot(list, slotId);
       if (!asked || !canWrite(asked)) return;
       markPending(slotId, { saving: true, error: null });
-      if (queuedRef.current.has(key)) return;
-      queuedRef.current.add(key);
+      if (entryDraftStore.queued.has(key)) return;
+      entryDraftStore.queued.add(key);
 
       await tabWriteQueue.enqueue(list, async () => {
-        queuedRef.current.delete(key);
+        entryDraftStore.queued.delete(key);
         const slot = findSlot(list, slotId);
-        if (deletedRef.current.has(key) || (slot && !canWrite(slot))) {
+        if (entryDraftStore.deleted.has(key) || (slot && !canWrite(slot))) {
           if (onScreen()) clearPending(slotId);
           return;
         }
         try {
           await writeSlot(forTab, list, slotId);
           // An edit made meanwhile has its own write in the queue by now.
-          if (queuedRef.current.has(key)) return;
-          failedRef.current.delete(key);
+          if (entryDraftStore.queued.has(key)) return;
+          entryDraftStore.failed.delete(key);
           if (onScreen()) clearPending(slotId);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           if (findSlot(list, slotId)) {
-            failedRef.current.set(key, msg);
+            entryDraftStore.failed.set(key, { op: 'save', message: msg });
             if (onScreen()) markPending(slotId, { saving: false, error: msg });
           } else {
-            failedRef.current.delete(key);
+            entryDraftStore.failed.delete(key);
             if (onScreen()) clearPending(slotId);
           }
           toast.error(`Save failed: ${msg}`);
@@ -597,14 +590,14 @@ export function EntryPage(): JSX.Element {
       if (!forTab || !sheetId) return;
       const list = tabQueueKey(sheetId, forTab);
       const key = entryKey(list, slotId);
-      const onScreen = (): boolean => listOnScreenRef.current === list;
+      const onScreen = (): boolean => mountedRef.current && listOnScreenRef.current === list;
       markPending(slotId, { saving: true, error: null });
       await tabWriteQueue.enqueue(list, async () => {
         try {
           // The entry leaves the screen only after the sheet confirmed: a user who
           // deletes and then navigates would otherwise see it come back.
           const slot = findSlot(list, slotId);
-          const inSheet = slot && (slot.rowIndex !== undefined || sentRef.current.has(key));
+          const inSheet = slot && (slot.rowIndex !== undefined || entryDraftStore.sent.has(key));
           // Undefined: it is gone from the sheet already, so there is nothing to delete.
           const row = inSheet ? (await lookUp(forTab, list, slotId))?.rowIndex : undefined;
           if (row !== undefined) await run((t) => deleteRow(sheetId, forTab, row, t));
@@ -618,12 +611,21 @@ export function EntryPage(): JSX.Element {
                   : s,
               ),
           );
-          deletedRef.current.add(key);
-          for (const ref of [baseRef, triedRef, sentRef, failedRef]) ref.current.delete(key);
+          entryDraftStore.deleted.add(key);
+          entryDraftStore.base.delete(key);
+          entryDraftStore.tried.delete(key);
+          entryDraftStore.sent.delete(key);
+          entryDraftStore.failed.delete(key);
           if (onScreen()) clearPending(slotId);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          if (onScreen()) markPending(slotId, { saving: false, error: msg });
+          if (findSlot(list, slotId)) {
+            entryDraftStore.failed.set(key, { op: 'delete', message: msg });
+            if (onScreen()) markPending(slotId, { saving: false, error: msg });
+          } else {
+            entryDraftStore.failed.delete(key);
+            if (onScreen()) clearPending(slotId);
+          }
           toast.error(`Delete failed: ${msg}`);
         }
       });
@@ -702,10 +704,27 @@ export function EntryPage(): JSX.Element {
 
   const handleSlotRetry = useCallback(
     (slotId: string): void => {
+      const failure = entryDraftStore.failed.get(entryKey(listOnScreenRef.current, slotId));
+      if (failure?.op === 'delete') {
+        void handleSlotDelete(slotId);
+        return;
+      }
       void persistSlot(slotId);
     },
-    [persistSlot],
+    [handleSlotDelete, persistSlot],
   );
+
+  const errorsByDate = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const [iso, daySlots] of slotsByDate) {
+      let count = 0;
+      for (const s of daySlots) {
+        if (pending[s.slotId]?.error) count += 1;
+      }
+      if (count > 0) counts.set(iso, count);
+    }
+    return counts;
+  }, [slotsByDate, pending]);
 
   const weekTotal = useMemo(
     () =>
@@ -793,6 +812,7 @@ export function EntryPage(): JSX.Element {
         sunday={week.sunday}
         selectedDate={week.selectedDate}
         slotsByDate={slotsByDate}
+        errorsByDate={errorsByDate}
         onSelect={week.setSelectedDate}
       />
 

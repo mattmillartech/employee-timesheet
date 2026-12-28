@@ -57,6 +57,7 @@ vi.mock('sonner', () => ({
 }));
 
 import { EntryPage } from '../EntryPage';
+import { resetEntryDraftStore } from '@/lib/entryDraftStore';
 import { SheetsApiError } from '@/lib/sheetsApi';
 import { calculateHours } from '@/lib/timeUtils';
 
@@ -101,6 +102,7 @@ function sheetRow(rowIndex: number, start: string, end: string, date = '2026-12-
 
 describe('EntryPage slot sync and performance', () => {
   beforeEach(() => {
+    resetEntryDraftStore();
     mockAppendRows.mockReset();
     mockUpdateRow.mockReset();
     mockDeleteRow.mockReset();
@@ -785,5 +787,136 @@ describe('EntryPage slot sync and performance', () => {
 
     addSpy.mockRestore();
     removeSpy.mockRestore();
+  });
+
+  it('retries a failed delete via the Retry button by calling deleteRow again without calling updateRow', async () => {
+    const row = sheetRow(2, '07:00', '15:00');
+    mockReadEmployeeSlots.mockResolvedValue([row]);
+    mockReadEmployeeRow.mockResolvedValue(row);
+    mockDeleteRow
+      .mockRejectedValueOnce(new SheetsApiError(500, 'server error'))
+      .mockResolvedValueOnce(undefined);
+    mockUpdateRow.mockResolvedValue(undefined);
+
+    renderEntryPage('/entry?date=2026-12-20');
+    await screen.findByLabelText('Work start time');
+
+    fireEvent.click(screen.getByLabelText('Delete work slot'));
+    const retryBtn = await screen.findByRole('button', { name: /retry/i });
+    expect(mockDeleteRow).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(retryBtn);
+    await waitFor(() => expect(mockDeleteRow).toHaveBeenCalledTimes(2));
+    expect(mockUpdateRow).not.toHaveBeenCalled();
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: /retry/i })).toBeNull();
+      // Auto-placeholder replaces the deleted slot with a fresh blank row
+      expect((screen.getByLabelText('Work start time') as HTMLInputElement).value).toBe('');
+    });
+  });
+
+  it('preserves a failed save edit across unmounting and remounting EntryPage', async () => {
+    const row = sheetRow(2, '07:00', '15:00');
+    mockReadEmployeeSlots.mockResolvedValue([row]);
+    mockReadEmployeeRow.mockResolvedValue(row);
+    mockUpdateRow
+      .mockRejectedValueOnce(new SheetsApiError(503, 'service unavailable'))
+      .mockResolvedValueOnce(undefined);
+
+    const view = renderEntryPage('/entry?date=2026-12-20');
+    const end = await screen.findByLabelText('Work end time');
+    fireEvent.focus(end);
+    fireEvent.change(end, { target: { value: '1630' } });
+    fireEvent.blur(end);
+
+    await screen.findByRole('button', { name: /retry/i });
+    expect((end as HTMLInputElement).value).toBe('16:30');
+
+    // Simulate navigating away to Dashboard or Settings (unmounting EntryPage)
+    view.unmount();
+
+    // Return to /entry (remounting EntryPage)
+    renderEntryPage('/entry?date=2026-12-20');
+    const retryAfterReturn = await screen.findByRole('button', { name: /retry/i });
+    expect((screen.getByLabelText('Work end time') as HTMLInputElement).value).toBe('16:30');
+    expect(screen.getByRole('alert').textContent).toContain('service unavailable');
+
+    // Retry succeeds on the restored edit
+    fireEvent.click(retryAfterReturn);
+    await waitFor(() => expect(mockUpdateRow).toHaveBeenCalledTimes(2));
+    expect(mockUpdateRow.mock.calls[1]![3]).toContain("'16:30");
+    await waitFor(() => expect(screen.queryByRole('button', { name: /retry/i })).toBeNull());
+  });
+
+  it('marks an unselected day tab with an error indicator in WeekStrip until Retry succeeds', async () => {
+    const sheet: Slot[] = [];
+    mockReadEmployeeSlots.mockImplementation(async () => [...sheet]);
+    const appendDef = deferred<number | null>();
+    mockAppendRows.mockReturnValueOnce(appendDef.promise).mockResolvedValueOnce(2);
+
+    renderEntryPage('/entry?date=2026-12-20');
+    const start0 = await screen.findByLabelText('Work start time');
+    const end0 = screen.getByLabelText('Work end time');
+
+    // Enter Sunday hours and press Enter to advance immediately to Monday while append is in flight
+    fireEvent.focus(start0);
+    fireEvent.change(start0, { target: { value: '0700' } });
+    fireEvent.focus(end0);
+    fireEvent.change(end0, { target: { value: '1500' } });
+    fireEvent.keyDown(end0, { key: 'Enter' });
+
+    await waitFor(() => {
+      expect(screen.getByText(/Monday, December 21, 2026/)).toBeTruthy();
+    });
+
+    // Reject Sunday's save while Monday is selected
+    await act(async () => {
+      appendDef.reject(new SheetsApiError(429, 'rate limited'));
+      await Promise.resolve();
+    });
+
+    // Sunday tab (unselected) must show error indicator, accessible error label, and danger styling (not text-success)
+    const sunErrorTab = await screen.findByRole('tab', { name: /Sun 20.*1 unsaved error/i });
+    expect(sunErrorTab.getAttribute('aria-selected')).toBe('false');
+    expect(sunErrorTab.textContent).toContain('!');
+    expect(sunErrorTab.innerHTML).not.toContain('text-success');
+    expect(sunErrorTab.innerHTML).toContain('text-danger');
+
+    // Click back to Sunday and click Retry
+    fireEvent.click(sunErrorTab);
+    const retryBtn = await screen.findByRole('button', { name: /retry/i });
+    fireEvent.click(retryBtn);
+
+    await waitFor(() => expect(screen.queryByRole('button', { name: /retry/i })).toBeNull());
+
+    // Switch back to Monday and verify Sunday tab no longer shows error and uses text-success
+    const monTab = screen.getByRole('tab', { name: /Mon/i });
+    fireEvent.click(monTab);
+    await waitFor(() => {
+      expect(screen.queryByRole('tab', { name: /unsaved error/i })).toBeNull();
+    });
+    const sunOkTab = screen.getByRole('tab', { name: /Sun.*20/i });
+    expect(sunOkTab.innerHTML).toContain('text-success');
+    expect(sunOkTab.textContent).not.toContain('!');
+  });
+
+  it('renders visible inline error text with role="alert" linked to Retry via aria-describedby', async () => {
+    const row = sheetRow(2, '07:00', '15:00');
+    mockReadEmployeeSlots.mockResolvedValue([row]);
+    mockReadEmployeeRow.mockResolvedValue(row);
+    mockUpdateRow.mockRejectedValueOnce(new SheetsApiError(500, 'sheet write timed out'));
+
+    renderEntryPage('/entry?date=2026-12-20');
+    const end = await screen.findByLabelText('Work end time');
+    fireEvent.focus(end);
+    fireEvent.change(end, { target: { value: '1600' } });
+    fireEvent.blur(end);
+
+    const retryBtn = await screen.findByRole('button', { name: /retry/i });
+    const alert = screen.getByRole('alert');
+    expect(alert.textContent).toContain('sheet write timed out');
+    const describedBy = retryBtn.getAttribute('aria-describedby');
+    expect(describedBy).toBeTruthy();
+    expect(alert.id).toBe(describedBy);
   });
 });
