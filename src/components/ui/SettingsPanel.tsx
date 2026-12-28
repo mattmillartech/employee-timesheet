@@ -1,4 +1,4 @@
-import { useMemo, useState, type JSX } from 'react';
+import { useState, type JSX } from 'react';
 import {
   DndContext,
   PointerSensor,
@@ -17,6 +17,7 @@ import {
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { GripVertical, EyeOff, Eye, Pencil } from 'lucide-react';
+import { toast } from 'sonner';
 import clsx from 'clsx';
 import type { Employee } from '@/types';
 
@@ -26,6 +27,7 @@ export type SettingsPanelProps = {
   onToggleActive: (tabName: string, active: boolean) => Promise<void>;
   onAddEmployee: () => void;
   onEditEmployee?: (employee: Employee) => void;
+  busyTabs?: ReadonlySet<string>;
 };
 
 export function SettingsPanel({
@@ -34,14 +36,13 @@ export function SettingsPanel({
   onToggleActive,
   onAddEmployee,
   onEditEmployee,
+  busyTabs,
 }: SettingsPanelProps): JSX.Element {
-  const [localOrder, setLocalOrder] = useState<Employee[]>(() => [...employees]);
+  const [pendingOrder, setPendingOrder] = useState<Employee[] | null>(null);
   const [savingReorder, setSavingReorder] = useState(false);
+  const [localTogglingTabs, setLocalTogglingTabs] = useState<Set<string>>(() => new Set());
 
-  // Keep local order in sync when employees prop changes (e.g., after add).
-  useMemo(() => {
-    setLocalOrder([...employees]);
-  }, [employees]);
+  const orderedEmployees = pendingOrder ?? employees;
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
@@ -49,22 +50,49 @@ export function SettingsPanel({
   );
 
   const handleDragEnd = async (event: DragEndEvent): Promise<void> => {
+    if (savingReorder) return;
     const { active, over } = event;
     if (!over || active.id === over.id) return;
-    const oldIndex = localOrder.findIndex((e) => e.tabName === active.id);
-    const newIndex = localOrder.findIndex((e) => e.tabName === over.id);
+    const oldIndex = orderedEmployees.findIndex((e) => e.tabName === active.id);
+    const newIndex = orderedEmployees.findIndex((e) => e.tabName === over.id);
     if (oldIndex < 0 || newIndex < 0) return;
-    const next = arrayMove(localOrder, oldIndex, newIndex);
-    setLocalOrder(next);
+    const next = arrayMove([...orderedEmployees], oldIndex, newIndex);
+    setPendingOrder(next);
     setSavingReorder(true);
     try {
       await onReorder(next.map((e) => e.tabName));
+    } catch (err) {
+      setPendingOrder(null);
+      toast.error(
+        `Couldn't save employee order: ${err instanceof Error ? err.message : String(err)}`,
+      );
     } finally {
+      setPendingOrder(null);
       setSavingReorder(false);
     }
   };
 
-  const tabIds = localOrder.map((e) => e.tabName);
+  const handleToggleRow = async (tabName: string, nextActive: boolean): Promise<void> => {
+    if (busyTabs?.has(tabName) || localTogglingTabs.has(tabName)) return;
+    setLocalTogglingTabs((prev) => {
+      const next = new Set(prev);
+      next.add(tabName);
+      return next;
+    });
+    try {
+      await onToggleActive(tabName, nextActive);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLocalTogglingTabs((prev) => {
+        const next = new Set(prev);
+        next.delete(tabName);
+        return next;
+      });
+    }
+  };
+
+  const tabIds = orderedEmployees.map((e) => e.tabName);
 
   return (
     <div className="space-y-3">
@@ -85,10 +113,12 @@ export function SettingsPanel({
       </header>
 
       {savingReorder ? (
-        <p className="text-xs text-muted animate-pulse">Saving order…</p>
+        <p className="text-xs text-muted animate-pulse" role="status">
+          Saving order…
+        </p>
       ) : null}
 
-      {localOrder.length === 0 ? (
+      {orderedEmployees.length === 0 ? (
         <div className="rounded-md border border-border bg-surface p-4 text-sm text-muted">
           No employees yet.
         </div>
@@ -96,11 +126,12 @@ export function SettingsPanel({
         <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={(e) => void handleDragEnd(e)}>
           <SortableContext items={tabIds} strategy={verticalListSortingStrategy}>
             <ul className="space-y-2">
-              {localOrder.map((emp) => (
+              {orderedEmployees.map((emp) => (
                 <SortableRow
                   key={emp.tabName}
                   employee={emp}
-                  onToggleActive={(next) => onToggleActive(emp.tabName, next)}
+                  isToggling={Boolean(busyTabs?.has(emp.tabName) || localTogglingTabs.has(emp.tabName))}
+                  onToggleActive={(next) => handleToggleRow(emp.tabName, next)}
                   onEdit={() => onEditEmployee?.(emp)}
                 />
               ))}
@@ -114,10 +145,12 @@ export function SettingsPanel({
 
 function SortableRow({
   employee,
+  isToggling,
   onToggleActive,
   onEdit,
 }: {
   employee: Employee;
+  isToggling: boolean;
   onToggleActive: (next: boolean) => Promise<void>;
   onEdit: () => void;
 }): JSX.Element {
@@ -164,23 +197,25 @@ function SortableRow({
       <button
         type="button"
         onClick={() => void onToggleActive(!employee.active)}
+        disabled={isToggling}
         className={clsx(
-          'inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-sm',
+          'inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-sm disabled:opacity-60 disabled:cursor-not-allowed',
           employee.active
             ? 'border-border bg-surface-2 hover:bg-border'
             : 'border-muted/30 bg-muted/10 text-muted hover:bg-muted/20',
         )}
-        aria-pressed={!employee.active}
+        aria-pressed={employee.active}
+        aria-label={`${employee.displayName} active`}
       >
         {employee.active ? (
           <>
             <Eye className="w-4 h-4" aria-hidden />
-            <span>Active</span>
+            <span>{isToggling ? 'Saving…' : 'Active'}</span>
           </>
         ) : (
           <>
             <EyeOff className="w-4 h-4" aria-hidden />
-            <span>Hidden</span>
+            <span>{isToggling ? 'Saving…' : 'Hidden'}</span>
           </>
         )}
       </button>

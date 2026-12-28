@@ -68,6 +68,13 @@ select option {
   color: var(--color-fg);
 }
 
+@layer base {
+  :is(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+    outline: 2px solid var(--color-primary);
+    outline-offset: 2px;
+  }
+}
+
 /* Tabular numerals for time + hour displays */
 .tabular-nums {
   font-variant-numeric: tabular-nums;

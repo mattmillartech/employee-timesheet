@@ -18,6 +18,7 @@ import type { AppSettings, DisplayMode, Employee, GoogleUserInfo, RawRow, Slot, 
 import { dayAbbrev, parseISODate, toISODate } from './dateUtils';
 import { calculateHours, isValidHHMM, normalizeStoredTime } from './timeUtils';
 import { resilientFetch, SheetsApiError } from './resilientFetch';
+import { TAB_NAME_RE } from './slugify';
 
 export { SheetsApiError };
 
@@ -509,8 +510,6 @@ async function renameSheetTab(
   });
   invalidateSheetIdCache(sheetId);
 }
-
-const TAB_NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
 /**
  * Rename an employee (or just update their displayName).
