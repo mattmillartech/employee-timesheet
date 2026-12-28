@@ -786,4 +786,14 @@ describe('EntryPage slot sync and performance', () => {
     addSpy.mockRestore();
     removeSpy.mockRestore();
   });
+
+  it('exposes a jump-to-today accessible label and title on the week-range button', async () => {
+    mockReadEmployeeSlots.mockResolvedValue([]);
+    renderEntryPage('/entry?date=2026-04-08');
+
+    const weekBtn = await screen.findByRole('button', {
+      name: /Apr 5 – 11, 2026.*jump to today/i,
+    });
+    expect(weekBtn.getAttribute('title')).toMatch(/jump to today/i);
+  });
 });

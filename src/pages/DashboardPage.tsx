@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from 'react';
 import { useNavigate } from 'react-router';
 import { toast } from 'sonner';
-import { RefreshCw, FileSpreadsheet } from 'lucide-react';
+import { ArrowLeft, RefreshCw, FileSpreadsheet } from 'lucide-react';
 import { useSheet } from '@/contexts/SheetContext';
 import { useSheetRunner } from '@/hooks/useSheetData';
 import { DashboardFilters } from '@/components/dashboard/DashboardFilters';
@@ -13,8 +13,23 @@ import {
   initOrRebuildDashboardTab,
   readEmployeeSlotsBatch,
 } from '@/lib/sheetsApi';
-import { nowInTimezone, shiftRange } from '@/lib/dateUtils';
+import {
+  format,
+  nowInTimezone,
+  parseISODate,
+  shiftRange,
+  startOfMonth,
+  startOfYear,
+  sundayOf,
+} from '@/lib/dateUtils';
 import type { DashboardScope, RangeKind, Slot } from '@/types';
+
+type DrilldownParent = {
+  range: RangeKind;
+  anchor: Date;
+  scope: DashboardScope;
+  label: string;
+};
 
 export function DashboardPage(): JSX.Element {
   const { sheetId, status, error, employees, activeEmployees, settings } = useSheet();
@@ -24,6 +39,7 @@ export function DashboardPage(): JSX.Element {
   const [scope, setScope] = useState<DashboardScope>({ kind: 'all' });
   const [range, setRange] = useState<RangeKind>('week');
   const [anchor, setAnchor] = useState<Date>(() => nowInTimezone(settings.timezone));
+  const [drilldownParent, setDrilldownParent] = useState<DrilldownParent | null>(null);
   const [slotsByEmployee, setSlotsByEmployee] = useState<Map<string, Slot[]>>(new Map());
   const [hasLoaded, setHasLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -87,6 +103,7 @@ export function DashboardPage(): JSX.Element {
     setHasLoaded(false);
     setSlotsByEmployee(new Map());
     setWithoutTab([]);
+    setDrilldownParent(null);
   }, [sheetId]);
 
   useEffect(() => {
@@ -105,8 +122,101 @@ export function DashboardPage(): JSX.Element {
     [employees, slotsByEmployee, range, anchor, scope],
   );
 
+  const formatViewLabel = (r: RangeKind, a: Date, s: DashboardScope): string => {
+    const periodLabel = (() => {
+      switch (r) {
+        case 'week':
+          return `Week of ${format(sundayOf(a), 'MMM d, yyyy')}`;
+        case 'month':
+          return format(startOfMonth(a), 'MMMM yyyy');
+        case 'year':
+          return String(startOfYear(a).getFullYear());
+        case 'all':
+          return 'All Time';
+        default:
+          return '';
+      }
+    })();
+    if (s.kind === 'employee') {
+      const emp = employees.find((e) => e.tabName === s.tabName);
+      return `${periodLabel} (${emp?.displayName ?? s.tabName})`;
+    }
+    return periodLabel;
+  };
+
+  const handleScopeChange = (next: DashboardScope): void => {
+    setDrilldownParent(null);
+    setScope(next);
+  };
+
+  const handleRangeChange = (next: RangeKind): void => {
+    setDrilldownParent(null);
+    setRange(next);
+  };
+
   const handleShiftAnchor = (direction: -1 | 1): void => {
+    setDrilldownParent(null);
     setAnchor((prev) => shiftRange(range, prev, direction));
+  };
+
+  const handleResetToday = (): void => {
+    setDrilldownParent(null);
+    setAnchor(nowInTimezone(settings.timezone));
+  };
+
+  const handleDrillToWeek = (weekStartISO: string, tabName?: string): void => {
+    const parsed = parseISODate(weekStartISO);
+    if (!parsed) return;
+    setDrilldownParent({
+      range,
+      anchor,
+      scope,
+      label: formatViewLabel(range, anchor, scope),
+    });
+    setRange('week');
+    setAnchor(parsed);
+    if (tabName !== undefined) {
+      setScope({ kind: 'employee', tabName });
+    }
+  };
+
+  const handleDrillToMonth = (monthIndex: number, tabName?: string): void => {
+    const nextAnchor = new Date(anchor.getFullYear(), monthIndex, 1);
+    setDrilldownParent({
+      range,
+      anchor,
+      scope,
+      label: formatViewLabel(range, anchor, scope),
+    });
+    setRange('month');
+    setAnchor(nextAnchor);
+    if (tabName !== undefined) {
+      setScope({ kind: 'employee', tabName });
+    }
+  };
+
+  const handleDrillToEmployeeYear = (tabName: string, lastEntryISO: string | null): void => {
+    const parsedLast = lastEntryISO ? parseISODate(lastEntryISO) : null;
+    const targetYear = parsedLast
+      ? parsedLast.getFullYear()
+      : nowInTimezone(settings.timezone).getFullYear();
+    setDrilldownParent({
+      range,
+      anchor,
+      scope,
+      label: formatViewLabel(range, anchor, scope),
+    });
+    setRange('year');
+    setAnchor(new Date(targetYear, 0, 1));
+    setScope({ kind: 'employee', tabName });
+  };
+
+  const handleBackFromDrilldown = (): void => {
+    if (!drilldownParent) return;
+    setRange(drilldownParent.range);
+    setAnchor(drilldownParent.anchor);
+    setScope(drilldownParent.scope);
+    setDrilldownParent(null);
   };
 
   const handleSyncToSheet = async (): Promise<void> => {
@@ -190,13 +300,26 @@ export function DashboardPage(): JSX.Element {
       <DashboardFilters
         employees={activeEmployees}
         scope={scope}
-        onScopeChange={setScope}
+        onScopeChange={handleScopeChange}
         range={range}
-        onRangeChange={setRange}
+        onRangeChange={handleRangeChange}
         anchor={anchor}
-        onAnchorChange={setAnchor}
+        onResetToday={handleResetToday}
         onShiftAnchor={handleShiftAnchor}
       />
+
+      {drilldownParent ? (
+        <div className="flex items-center gap-2 text-sm no-print">
+          <button
+            type="button"
+            onClick={handleBackFromDrilldown}
+            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 py-1 text-sm text-fg hover:bg-surface-2 hover:text-primary transition-colors focus:outline-none focus:ring-2 focus:ring-primary"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" aria-hidden />
+            <span>Back to {drilldownParent.label}</span>
+          </button>
+        </div>
+      ) : null}
 
       {activeEmployees.length === 0 ? (
         <div className="rounded-md border border-border bg-surface p-4 text-sm">
@@ -241,7 +364,12 @@ export function DashboardPage(): JSX.Element {
           onCellClick={handleWeekCellClick}
         />
       ) : (
-        <RangeSummaryTable view={view} />
+        <RangeSummaryTable
+          view={view}
+          onDrillToWeek={handleDrillToWeek}
+          onDrillToMonth={handleDrillToMonth}
+          onDrillToEmployeeYear={handleDrillToEmployeeYear}
+        />
       )}
     </section>
   );

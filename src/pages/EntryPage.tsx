@@ -762,6 +762,8 @@ export function EntryPage(): JSX.Element {
           <button
             type="button"
             onClick={week.gotoThisWeek}
+            title="Jump to today"
+            aria-label={`${formatWeekRange(week.sunday)} — jump to today`}
             className="inline-flex items-center gap-1.5 text-sm px-3 py-1.5 rounded-md border border-border bg-surface hover:bg-surface-2"
           >
             <Calendar className="w-4 h-4" aria-hidden />
