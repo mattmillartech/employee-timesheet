@@ -173,7 +173,7 @@ export function SettingsPage(): JSX.Element {
   };
 
   return (
-    <section className="p-6 max-w-3xl space-y-8">
+    <section className="max-w-3xl space-y-8">
       <header>
         <h2 className="text-xl font-semibold">Settings</h2>
         <p className="text-muted text-sm">
@@ -238,7 +238,7 @@ export function SettingsPage(): JSX.Element {
               type="button"
               onClick={() => setSheetId(sheetIdDraft.trim())}
               disabled={!sheetIdDraft.trim() || sheetIdDraft.trim() === sheetId}
-              className="rounded-md bg-primary text-primary-fg px-4 py-2 text-sm font-medium disabled:opacity-50"
+              className="rounded-md bg-primary text-primary-fg px-4 py-2 text-sm font-medium hover:opacity-95 disabled:opacity-50 transition-opacity"
             >
               Use this sheet
             </button>
@@ -254,7 +254,7 @@ export function SettingsPage(): JSX.Element {
             type="button"
             onClick={() => void handleCreateNewSheet()}
             disabled={creatingSheet}
-            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface-2 px-3 py-1.5 text-sm hover:bg-border disabled:opacity-60"
+            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface-2 px-3 py-2 text-sm hover:bg-border disabled:opacity-60"
           >
             <Plus className="w-4 h-4" aria-hidden />
             <span>{creatingSheet ? 'Creating…' : 'Create a new sheet in my Drive'}</span>
@@ -263,7 +263,7 @@ export function SettingsPage(): JSX.Element {
             type="button"
             onClick={() => void handleInitDashboard()}
             disabled={dashboardBusy}
-            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface-2 px-3 py-1.5 text-sm hover:bg-border disabled:opacity-60"
+            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface-2 px-3 py-2 text-sm hover:bg-border disabled:opacity-60"
           >
             <FileSpreadsheet className="w-4 h-4" aria-hidden />
             <span>{dashboardBusy ? 'Building…' : 'Initialize / rebuild Dashboard tab'}</span>

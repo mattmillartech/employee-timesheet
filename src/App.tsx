@@ -36,30 +36,25 @@ export function App(): JSX.Element {
     return fullScreenLoadingFallback;
   }
 
-  if (status !== 'signed-in') {
-    return (
-      <>
+  return (
+    <>
+      {status !== 'signed-in' ? (
         <Suspense fallback={fullScreenLoadingFallback}>
           <LoginPage />
         </Suspense>
-        <Toaster position="top-right" richColors closeButton />
-      </>
-    );
-  }
-
-  return (
-    <>
-      <AppShell>
-        <Suspense fallback={routeLoadingFallback}>
-          <Routes>
-            <Route path="/" element={<DashboardPage />} />
-            <Route path="/entry" element={<EntryPage />} />
-            <Route path="/settings" element={<SettingsPage />} />
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
-        </Suspense>
-      </AppShell>
-      <Toaster position="top-right" richColors closeButton />
+      ) : (
+        <AppShell>
+          <Suspense fallback={routeLoadingFallback}>
+            <Routes>
+              <Route path="/" element={<DashboardPage />} />
+              <Route path="/entry" element={<EntryPage />} />
+              <Route path="/settings" element={<SettingsPage />} />
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </Suspense>
+        </AppShell>
+      )}
+      <Toaster position="top-right" theme="system" richColors closeButton />
     </>
   );
 }

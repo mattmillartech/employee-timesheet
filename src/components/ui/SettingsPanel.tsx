@@ -78,7 +78,7 @@ export function SettingsPanel({
         <button
           type="button"
           onClick={onAddEmployee}
-          className="rounded-md bg-primary text-primary-fg px-3 py-1.5 text-sm font-medium"
+          className="rounded-md bg-primary text-primary-fg px-3 py-1.5 text-sm font-medium hover:opacity-95 transition-opacity"
         >
           + Add Employee
         </button>
