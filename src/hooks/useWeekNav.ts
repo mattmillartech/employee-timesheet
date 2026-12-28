@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { addDays, nowInTimezone, sundayOf, toISODate } from '@/lib/dateUtils';
+import { addDays, nowInTimezone, parseISODate, sundayOf, toISODate } from '@/lib/dateUtils';
 
 export type WeekNav = {
   sunday: Date;
@@ -15,8 +15,7 @@ export function useWeekNav(timezone: string, initialISO?: string): WeekNav {
   const todayDate = useMemo(() => nowInTimezone(timezone), [timezone]);
   const initialDate = useMemo(() => {
     if (!initialISO) return undefined;
-    const parts = initialISO.split('-').map(Number);
-    return new Date(parts[0] ?? 1970, (parts[1] ?? 1) - 1, parts[2] ?? 1);
+    return parseISODate(initialISO) ?? undefined;
   }, [initialISO]);
 
   const [anchor, setAnchor] = useState<Date>(
@@ -42,23 +41,21 @@ export function useWeekNav(timezone: string, initialISO?: string): WeekNav {
     setSelectedDate(toISODate(initialDate));
   }, [initialDate]);
 
-  const gotoPrevWeek = useCallback((): void => {
-    setAnchor((prev) => addDays(prev, -7));
+  const shiftWeek = useCallback((deltaDays: number): void => {
+    setAnchor((prev) => addDays(prev, deltaDays));
     setSelectedDate((prev) => {
-      const parts = prev.split('-').map(Number);
-      const d = new Date(parts[0] ?? 1970, (parts[1] ?? 1) - 1, parts[2] ?? 1);
-      return toISODate(addDays(d, -7));
+      const parsed = parseISODate(prev);
+      return parsed ? toISODate(addDays(parsed, deltaDays)) : prev;
     });
   }, []);
 
+  const gotoPrevWeek = useCallback((): void => {
+    shiftWeek(-7);
+  }, [shiftWeek]);
+
   const gotoNextWeek = useCallback((): void => {
-    setAnchor((prev) => addDays(prev, 7));
-    setSelectedDate((prev) => {
-      const parts = prev.split('-').map(Number);
-      const d = new Date(parts[0] ?? 1970, (parts[1] ?? 1) - 1, parts[2] ?? 1);
-      return toISODate(addDays(d, 7));
-    });
-  }, []);
+    shiftWeek(7);
+  }, [shiftWeek]);
 
   const gotoThisWeek = useCallback((): void => {
     setAnchor(todayDate);
