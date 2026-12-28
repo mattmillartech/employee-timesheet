@@ -1,3 +1,4 @@
+import { createRef } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { TimeInput } from '@/components/entry/TimeInput';
@@ -238,6 +239,57 @@ describe('TimeInput', () => {
       expect(onCommit).not.toHaveBeenCalled();
       expect(onEscape).toHaveBeenCalledTimes(1);
       expect(input.value).toBe('07:00');
+    });
+  });
+
+  describe('ref forwarding', () => {
+    it('forwards callback ref to the input element, supports .focus(), and clears on unmount', () => {
+      const refCallback = vi.fn<(el: HTMLInputElement | null) => void>();
+      const { unmount } = render(
+        <TimeInput
+          ref={refCallback}
+          value="07:00"
+          displayMode="24h"
+          ariaLabel="Start time"
+          onCommit={vi.fn()}
+        />,
+      );
+
+      const input = screen.getByLabelText('Start time') as HTMLInputElement;
+      expect(refCallback).toHaveBeenCalledTimes(1);
+      expect(refCallback).toHaveBeenLastCalledWith(input);
+
+      const receivedEl = refCallback.mock.calls[0]?.[0];
+      expect(receivedEl).toBeInstanceOf(HTMLInputElement);
+      receivedEl?.focus();
+      expect(document.activeElement).toBe(input);
+
+      unmount();
+      expect(refCallback).toHaveBeenCalledTimes(2);
+      expect(refCallback.mock.calls[1]?.[0]).toBeNull();
+    });
+
+    it('forwards object ref to the input element, supports .focus(), and clears on unmount', () => {
+      const inputRef = createRef<HTMLInputElement>();
+      const { unmount } = render(
+        <TimeInput
+          ref={inputRef}
+          value="07:00"
+          displayMode="24h"
+          ariaLabel="End time"
+          onCommit={vi.fn()}
+        />,
+      );
+
+      const input = screen.getByLabelText('End time') as HTMLInputElement;
+      expect(inputRef.current).toBe(input);
+      expect(inputRef.current).toBeInstanceOf(HTMLInputElement);
+
+      inputRef.current?.focus();
+      expect(document.activeElement).toBe(input);
+
+      unmount();
+      expect(inputRef.current).toBeNull();
     });
   });
 });
