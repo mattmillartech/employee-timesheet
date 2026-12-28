@@ -36,12 +36,30 @@ const EMPLOYEES: Employee[] = [
 
 const mockRun = vi.fn(<T,>(fn: (token: string) => Promise<T>): Promise<T> => fn('test-token'));
 
+const mockCancelSheetLoad = vi.fn();
+const mockRetrySheetLoad = vi.fn();
+
+let sheetMockState: {
+  sheetId: string;
+  activeEmployees: Employee[];
+  settings: { timezone: string; displayMode: '24h' | '12h' };
+  status: 'idle' | 'loading' | 'provisioning' | 'ready' | 'error';
+  error: string | null;
+  retryStatus: import('@/lib/sheetsApi').RetryInfo | null;
+} = {
+  sheetId: 'sheet-123',
+  activeEmployees: EMPLOYEES,
+  settings: { timezone: 'America/Los_Angeles', displayMode: '24h' },
+  status: 'ready',
+  error: null,
+  retryStatus: null,
+};
+
 vi.mock('@/contexts/SheetContext', () => ({
   useSheet: () => ({
-    sheetId: 'sheet-123',
-    activeEmployees: EMPLOYEES,
-    settings: { timezone: 'America/Los_Angeles', displayMode: '24h' as const },
-    status: 'ready' as const,
+    ...sheetMockState,
+    cancelLoad: mockCancelSheetLoad,
+    retryLoad: mockRetrySheetLoad,
   }),
 }));
 
@@ -107,6 +125,16 @@ describe('EntryPage slot sync and performance', () => {
     mockReadEmployeeSlots.mockReset();
     mockReadEmployeeRow.mockReset();
     mockRun.mockClear();
+    mockCancelSheetLoad.mockReset();
+    mockRetrySheetLoad.mockReset();
+    sheetMockState = {
+      sheetId: 'sheet-123',
+      activeEmployees: EMPLOYEES,
+      settings: { timezone: 'America/Los_Angeles', displayMode: '24h' },
+      status: 'ready',
+      error: null,
+      retryStatus: null,
+    };
   });
 
   afterEach(() => {
@@ -785,5 +813,140 @@ describe('EntryPage slot sync and performance', () => {
 
     addSpy.mockRestore();
     removeSpy.mockRestore();
+  });
+
+  it('shows sheet error with Retry button instead of waiting placeholder when sheet status is error', () => {
+    sheetMockState.status = 'error';
+    sheetMockState.error = 'Google Sheets is temporarily unavailable.';
+
+    renderEntryPage('/entry?date=2026-12-20');
+
+    expect(screen.queryByText(/Waiting on sheet data/)).toBeNull();
+    expect(screen.getByText("Couldn't load sheet")).toBeTruthy();
+    expect(screen.getByText('Google Sheets is temporarily unavailable.')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(mockRetrySheetLoad).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders inline retry status with Cancel during slot load, aborts on Cancel, and recovers on Retry', async () => {
+    let capturedSignal: AbortSignal | undefined;
+    let capturedOnRetry: import('@/lib/sheetsApi').ReadOptions['onRetry'];
+    let calls = 0;
+
+    mockReadEmployeeSlots.mockImplementation(
+      (_sheetId: string, _tab: string, _tok: string, opts?: import('@/lib/sheetsApi').ReadOptions) => {
+        calls += 1;
+        if (calls === 1) {
+          capturedSignal = opts?.signal;
+          capturedOnRetry = opts?.onRetry;
+          return new Promise<Slot[]>((_resolve, reject) => {
+            opts?.signal?.addEventListener('abort', () => {
+              const err = new Error('The operation was aborted.');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          });
+        }
+        return Promise.resolve([]);
+      },
+    );
+
+    render(
+      <MemoryRouter initialEntries={['/entry?date=2026-12-20']}>
+        <EntryPage />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(capturedSignal).toBeDefined();
+    });
+    expect(screen.getByText('Loading…')).toBeTruthy();
+
+    act(() => {
+      capturedOnRetry?.({
+        attempt: 2,
+        maxAttempts: 4,
+        delayMs: 2000,
+        reason: 'rate-limit',
+        status: 429,
+      });
+    });
+
+    expect(screen.getByRole('status').textContent).toContain('attempt 2 of 4');
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(screen.getByText('Loading was cancelled.')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => {
+      expect(screen.queryByText('Loading was cancelled.')).toBeNull();
+    });
+    expect(mockReadEmployeeSlots).toHaveBeenCalledTimes(2);
+  });
+
+  it('aborts stale employee read on employee switch while preserving queued writes in tabWriteQueue', async () => {
+    const signalsByTab = new Map<string, AbortSignal | undefined>();
+    const appendDef = deferred<number | null>();
+    mockAppendRows.mockReturnValueOnce(appendDef.promise);
+
+    let aliceReads = 0;
+    mockReadEmployeeSlots.mockImplementation(
+      (_sheetId: string, tab: string, _tok: string, opts?: import('@/lib/sheetsApi').ReadOptions) => {
+        signalsByTab.set(tab, opts?.signal);
+        if (tab === 'alice') {
+          aliceReads += 1;
+          return Promise.resolve([]);
+        }
+        // Bob's read stays pending so we can switch back and verify abort.
+        return new Promise<Slot[]>((_resolve, reject) => {
+          opts?.signal?.addEventListener('abort', () => {
+            const err = new Error('The operation was aborted.');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      },
+    );
+
+    render(
+      <MemoryRouter initialEntries={['/entry?date=2026-12-20']}>
+        <EntryPage />
+      </MemoryRouter>,
+    );
+
+    // Wait for Alice to load and queue a write
+    const startInput = await screen.findByLabelText('Work start time');
+    const endInput = screen.getByLabelText('Work end time');
+    fireEvent.focus(startInput);
+    fireEvent.change(startInput, { target: { value: '0800' } });
+    fireEvent.focus(endInput);
+    fireEvent.change(endInput, { target: { value: '1600' } });
+    await waitFor(() => expect(mockAppendRows).toHaveBeenCalledTimes(1));
+
+    // Switch to Bob while Alice's write is still in flight
+    const employeeSelect = screen.getByRole('combobox');
+    fireEvent.change(employeeSelect, { target: { value: 'bob' } });
+
+    await waitFor(() => {
+      expect(signalsByTab.get('bob')).toBeDefined();
+    });
+    const bobSignal = signalsByTab.get('bob');
+    expect(bobSignal?.aborted).toBe(false);
+
+    // Switch back to Alice while Bob's read is still pending -> Bob's read must be aborted
+    fireEvent.change(employeeSelect, { target: { value: 'alice' } });
+    expect(bobSignal?.aborted).toBe(true);
+
+    // Alice's queued write is unaffected and completes normally
+    await act(async () => {
+      appendDef.resolve(2);
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(aliceReads).toBeGreaterThanOrEqual(2);
+    });
+    expect(mockAppendRows).toHaveBeenCalledTimes(1);
   });
 });

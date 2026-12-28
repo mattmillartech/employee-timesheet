@@ -12,12 +12,24 @@ import { aggregate } from '@/lib/dashboardAggregator';
 import {
   initOrRebuildDashboardTab,
   readEmployeeSlotsBatch,
+  type RetryInfo,
 } from '@/lib/sheetsApi';
+import { formatRetryStatus } from '@/lib/resilientFetch';
 import { nowInTimezone, shiftRange } from '@/lib/dateUtils';
 import type { DashboardScope, RangeKind, Slot } from '@/types';
 
 export function DashboardPage(): JSX.Element {
-  const { sheetId, status, error, employees, activeEmployees, settings } = useSheet();
+  const {
+    sheetId,
+    status,
+    error,
+    retryStatus: sheetRetryStatus,
+    cancelLoad: cancelSheetLoad,
+    retryLoad: retrySheetLoad,
+    employees,
+    activeEmployees,
+    settings,
+  } = useSheet();
   const run = useSheetRunner();
   const navigate = useNavigate();
 
@@ -28,8 +40,10 @@ export function DashboardPage(): JSX.Element {
   const [hasLoaded, setHasLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [retryStatus, setRetryStatus] = useState<RetryInfo | null>(null);
   const [withoutTab, setWithoutTab] = useState<string[]>([]);
   const latestLoadRef = useRef(0);
+  const loadControllerRef = useRef<AbortController | null>(null);
   const [syncing, setSyncing] = useState(false);
 
   const employeesToLoad = useMemo(
@@ -42,8 +56,12 @@ export function DashboardPage(): JSX.Element {
 
   const loadSlots = useCallback(
     async (options?: { bypassCache?: boolean }): Promise<void> => {
+      // Abort any previous in-flight batch read before starting a new one.
+      loadControllerRef.current?.abort();
+      loadControllerRef.current = null;
       // Counted first, so a load that is still running for another sheet is dropped.
       latestLoadRef.current += 1;
+      setRetryStatus(null);
       if (!sheetId || status !== 'ready') return;
       const thisLoad = latestLoadRef.current;
       const isLatest = (): boolean => latestLoadRef.current === thisLoad;
@@ -55,6 +73,8 @@ export function DashboardPage(): JSX.Element {
         setHasLoaded(true);
         return;
       }
+      const controller = new AbortController();
+      loadControllerRef.current = controller;
       setLoading(true);
       setLoadError(null);
       try {
@@ -66,31 +86,61 @@ export function DashboardPage(): JSX.Element {
             sheetId,
             employeesToLoad.map((e) => e.tabName),
             t,
-            { bypassCache: options?.bypassCache },
+            {
+              bypassCache: options?.bypassCache,
+              signal: controller.signal,
+              onRetry: (info) => {
+                if (isLatest() && !controller.signal.aborted) {
+                  setRetryStatus(info);
+                }
+              },
+            },
           ),
         );
-        if (!isLatest()) return;
+        if (!isLatest() || controller.signal.aborted) return;
         setSlotsByEmployee(map);
         setWithoutTab(employeesToLoad.filter((e) => !map.has(e.tabName)).map((e) => e.displayName));
         setHasLoaded(true);
       } catch (err) {
+        if (controller.signal.aborted) return;
         if (isLatest()) setLoadError(err instanceof Error ? err.message : String(err));
       } finally {
-        if (isLatest()) setLoading(false);
+        if (loadControllerRef.current === controller) {
+          loadControllerRef.current = null;
+        }
+        if (isLatest()) {
+          setLoading(false);
+          setRetryStatus(null);
+        }
       }
     },
     [employeesToLoad, run, sheetId, status],
   );
+
+  const cancelSlotsLoad = useCallback((): void => {
+    latestLoadRef.current += 1;
+    loadControllerRef.current?.abort();
+    loadControllerRef.current = null;
+    setLoading(false);
+    setRetryStatus(null);
+    setLoadError('Loading was cancelled.');
+  }, []);
 
   // Another sheet: its hours have not been loaded yet, so show no totals.
   useEffect(() => {
     setHasLoaded(false);
     setSlotsByEmployee(new Map());
     setWithoutTab([]);
+    setLoadError(null);
+    setRetryStatus(null);
   }, [sheetId]);
 
   useEffect(() => {
     void loadSlots();
+    return () => {
+      loadControllerRef.current?.abort();
+      loadControllerRef.current = null;
+    };
   }, [loadSlots]);
 
   const view = useMemo(
@@ -127,8 +177,20 @@ export function DashboardPage(): JSX.Element {
 
   if (status === 'loading') {
     return (
-      <section className="p-6">
+      <section className="p-6 space-y-2">
         <p className="text-muted">Loading sheet data…</p>
+        {sheetRetryStatus ? (
+          <div className="flex flex-wrap items-center gap-3 text-sm text-muted">
+            <span role="status">{formatRetryStatus(sheetRetryStatus)}</span>
+            <button
+              type="button"
+              onClick={cancelSheetLoad}
+              className="rounded-md border border-border bg-surface px-2.5 py-1 text-xs font-medium text-fg hover:bg-surface-2"
+            >
+              Cancel
+            </button>
+          </div>
+        ) : null}
       </section>
     );
   }
@@ -136,9 +198,19 @@ export function DashboardPage(): JSX.Element {
   if (status === 'error') {
     return (
       <section className="p-6">
-        <div className="rounded-md border border-danger/40 bg-danger/10 p-4 text-sm">
-          <p className="font-medium text-danger">Couldn't load sheet</p>
-          <p className="mt-1 text-fg/80">{error}</p>
+        <div role="alert" className="rounded-md border border-danger/40 bg-danger/10 p-4 text-sm space-y-3">
+          <div>
+            <p className="font-medium text-danger">Couldn't load sheet</p>
+            <p className="mt-1 text-fg/80">{error}</p>
+          </div>
+          <button
+            type="button"
+            onClick={retrySheetLoad}
+            className="inline-flex items-center gap-1.5 rounded-md border border-danger/40 bg-surface px-3 py-1.5 text-sm font-medium hover:bg-surface-2"
+          >
+            <RefreshCw className="w-4 h-4" aria-hidden />
+            <span>Retry</span>
+          </button>
         </div>
       </section>
     );
@@ -231,17 +303,48 @@ export function DashboardPage(): JSX.Element {
           </button>
         </div>
       ) : !hasLoaded && loading ? (
-        <div className="rounded-md border border-border bg-surface p-6 text-sm text-muted">
-          Loading timesheet hours…
+        <div className="rounded-md border border-border bg-surface p-6 text-sm text-muted space-y-2">
+          <p>Loading timesheet hours…</p>
+          {retryStatus ? (
+            <div className="flex flex-wrap items-center gap-3">
+              <span role="status">{formatRetryStatus(retryStatus)}</span>
+              <button
+                type="button"
+                onClick={cancelSlotsLoad}
+                className="rounded-md border border-border bg-surface-2 px-2.5 py-1 text-xs font-medium text-fg hover:bg-surface"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : null}
         </div>
-      ) : view.kind === 'week' ? (
-        <WeekViewTable
-          view={view}
-          displayMode={settings.displayMode}
-          onCellClick={handleWeekCellClick}
-        />
       ) : (
-        <RangeSummaryTable view={view} />
+        <>
+          {loading && retryStatus ? (
+            <div
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-border bg-surface px-4 py-2.5 text-sm text-muted"
+            >
+              <span>{formatRetryStatus(retryStatus)}</span>
+              <button
+                type="button"
+                onClick={cancelSlotsLoad}
+                className="rounded-md border border-border bg-surface-2 px-2.5 py-1 text-xs font-medium text-fg hover:bg-surface"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : null}
+          {view.kind === 'week' ? (
+            <WeekViewTable
+              view={view}
+              displayMode={settings.displayMode}
+              onCellClick={handleWeekCellClick}
+            />
+          ) : (
+            <RangeSummaryTable view={view} />
+          )}
+        </>
       )}
     </section>
   );

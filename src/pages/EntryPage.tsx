@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, type JSX } from 'react';
 import { toast } from 'sonner';
-import { ChevronLeft, ChevronRight, Calendar } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Calendar, RefreshCw } from 'lucide-react';
 import { useSearchParams } from 'react-router';
 import { useSheet } from '@/contexts/SheetContext';
 import { useSheetRunner } from '@/hooks/useSheetData';
@@ -16,7 +16,9 @@ import {
   SheetsApiError,
   slotToRowDerived,
   updateRow,
+  type RetryInfo,
 } from '@/lib/sheetsApi';
+import { formatRetryStatus } from '@/lib/resilientFetch';
 import { dayAbbrev, formatWeekRange, parseISODate, toISODate } from '@/lib/dateUtils';
 import { calculateHours, formatHours, isValidHHMM } from '@/lib/timeUtils';
 import { EMPLOYEE_RANGE } from '@/lib/constants';
@@ -72,7 +74,16 @@ function newSlot(date: string, slotType: SlotType): Slot {
 }
 
 export function EntryPage(): JSX.Element {
-  const { sheetId, activeEmployees, settings, status } = useSheet();
+  const {
+    sheetId,
+    activeEmployees,
+    settings,
+    status,
+    error: sheetError,
+    retryStatus: sheetRetryStatus,
+    cancelLoad: cancelSheetLoad,
+    retryLoad: retrySheetLoad,
+  } = useSheet();
   const run = useSheetRunner();
   const [searchParams] = useSearchParams();
 
@@ -80,7 +91,9 @@ export function EntryPage(): JSX.Element {
   const [slots, setSlots] = useState<Slot[]>([]);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [retryStatus, setRetryStatus] = useState<RetryInfo | null>(null);
   const [pending, setPending] = useState<PendingMap>({});
+  const loadControllerRef = useRef<AbortController | null>(null);
 
   const requestedTab = (searchParams.get('employee') ?? '').trim();
   const requestedDate = (searchParams.get('date') ?? '').trim();
@@ -214,23 +227,36 @@ export function EntryPage(): JSX.Element {
   }, []);
 
   const reload = useCallback(async (): Promise<void> => {
+    loadControllerRef.current?.abort();
+    loadControllerRef.current = null;
+    setRetryStatus(null);
     if (!selectedTab || !sheetId) return;
     const forTab = selectedTab;
     const list = tabQueueKey(sheetId, forTab);
     const forEpoch = tabEpochRef.current;
     const isCurrent = (): boolean =>
       list === listOnScreenRef.current && tabEpochRef.current === forEpoch;
+    const controller = new AbortController();
+    loadControllerRef.current = controller;
     setLoading(true);
     setLoadError(null);
     try {
       // In the queue, so the read comes after writes that are still waiting.
       await tabWriteQueue.enqueue(list, async () => {
-        if (!isCurrent()) return;
+        if (!isCurrent() || controller.signal.aborted) return;
         const fresh = await run((t) =>
-          readEmployeeSlots(sheetId, forTab, t, { bypassCache: true }),
+          readEmployeeSlots(sheetId, forTab, t, {
+            bypassCache: true,
+            signal: controller.signal,
+            onRetry: (info) => {
+              if (isCurrent() && !controller.signal.aborted) {
+                setRetryStatus(info);
+              }
+            },
+          }),
         );
         // The user may have switched employees mid-fetch — drop stale results.
-        if (!isCurrent()) return;
+        if (!isCurrent() || controller.signal.aborted) return;
         if (loadedTabRef.current !== forTab) {
           // Back at this employee: empty rows from the last visit are not worth keeping.
           updateSlots(list, (prev) =>
@@ -246,27 +272,51 @@ export function EntryPage(): JSX.Element {
         }
       });
     } catch (err) {
+      if (controller.signal.aborted) return;
       if (isCurrent()) setLoadError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (isCurrent()) setLoading(false);
+      if (loadControllerRef.current === controller) {
+        loadControllerRef.current = null;
+      }
+      if (isCurrent()) {
+        setLoading(false);
+        setRetryStatus(null);
+      }
     }
   }, [run, sheetId, selectedTab, takeFresh, updateSlots, markPending]);
 
-  // When the employee changes, wipe any slot state left over from the previous
-  // employee, bump the tab epoch (so a read for the previous employee is
-  // dropped; its queued writes still go out), invalidate loadedTabRef (so the merged
-  // effect skips until reload completes), and reset smart-default. Runs BEFORE the reload
-  // effect so reload() captures the new epoch.
+  const cancelReload = useCallback((): void => {
+    tabEpochRef.current += 1;
+    loadControllerRef.current?.abort();
+    loadControllerRef.current = null;
+    setLoading(false);
+    setRetryStatus(null);
+    setLoadError('Loading was cancelled.');
+  }, []);
+
+  // When the employee changes, abort any in-flight read, wipe any slot state left
+  // over from the previous employee, bump the tab epoch (so a read for the previous
+  // employee is dropped; its queued writes still go out), invalidate loadedTabRef
+  // (so the merged effect skips until reload completes), and reset smart-default.
+  // Runs BEFORE the reload effect so reload() captures the new epoch.
   useEffect(() => {
+    loadControllerRef.current?.abort();
+    loadControllerRef.current = null;
     tabEpochRef.current += 1;
     setSlots([]);
     setPending({});
+    setLoadError(null);
+    setRetryStatus(null);
     smartDefaultAppliedRef.current = '';
     loadedTabRef.current = '';
   }, [selectedTab, sheetId]);
 
   useEffect(() => {
     void reload();
+    return () => {
+      loadControllerRef.current?.abort();
+      loadControllerRef.current = null;
+    };
   }, [reload]);
 
   const slotsByDate = useMemo(() => {
@@ -718,10 +768,47 @@ export function EntryPage(): JSX.Element {
 
   const currentDaySlots = slotsByDate.get(week.selectedDate) ?? [];
 
-  if (status !== 'ready') {
+  if (status === 'error') {
     return (
       <section className="p-6">
+        <div role="alert" className="rounded-md border border-danger/40 bg-danger/10 p-4 text-sm space-y-3">
+          <div>
+            <p className="font-medium text-danger">Couldn't load sheet</p>
+            <p className="mt-1 text-fg/80">{sheetError}</p>
+          </div>
+          {retrySheetLoad ? (
+            <button
+              type="button"
+              onClick={retrySheetLoad}
+              className="inline-flex items-center gap-1.5 rounded-md border border-danger/40 bg-surface px-3 py-1.5 text-sm font-medium hover:bg-surface-2"
+            >
+              <RefreshCw className="w-4 h-4" aria-hidden />
+              <span>Retry</span>
+            </button>
+          ) : null}
+        </div>
+      </section>
+    );
+  }
+
+  if (status !== 'ready') {
+    return (
+      <section className="p-6 space-y-2">
         <p className="text-muted">Waiting on sheet data…</p>
+        {sheetRetryStatus ? (
+          <div className="flex flex-wrap items-center gap-3 text-sm text-muted">
+            <span role="status">{formatRetryStatus(sheetRetryStatus)}</span>
+            {cancelSheetLoad ? (
+              <button
+                type="button"
+                onClick={cancelSheetLoad}
+                className="rounded-md border border-border bg-surface px-2.5 py-1 text-xs font-medium text-fg hover:bg-surface-2"
+              >
+                Cancel
+              </button>
+            ) : null}
+          </div>
+        ) : null}
       </section>
     );
   }
@@ -783,9 +870,20 @@ export function EntryPage(): JSX.Element {
       </header>
 
       {loadError ? (
-        <div className="rounded-md border border-danger/40 bg-danger/10 p-3 text-sm">
-          <p className="font-medium text-danger">Couldn't load slots</p>
-          <p className="mt-1 text-fg/80">{loadError}</p>
+        <div role="alert" className="rounded-md border border-danger/40 bg-danger/10 p-3 text-sm space-y-2">
+          <div>
+            <p className="font-medium text-danger">Couldn't load slots</p>
+            <p className="mt-1 text-fg/80">{loadError}</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void reload()}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 rounded-md border border-danger/40 bg-surface px-3 py-1.5 text-sm font-medium hover:bg-surface-2 disabled:opacity-60"
+          >
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} aria-hidden />
+            <span>{loading ? 'Retrying…' : 'Retry'}</span>
+          </button>
         </div>
       ) : null}
 
@@ -797,23 +895,52 @@ export function EntryPage(): JSX.Element {
       />
 
       {loading && slots.length === 0 ? (
-        <div className="rounded-xl border border-border bg-surface p-6 text-sm text-muted">
-          Loading…
+        <div className="rounded-xl border border-border bg-surface p-6 text-sm text-muted space-y-2">
+          <p>Loading…</p>
+          {retryStatus ? (
+            <div className="flex flex-wrap items-center gap-3">
+              <span role="status">{formatRetryStatus(retryStatus)}</span>
+              <button
+                type="button"
+                onClick={cancelReload}
+                className="rounded-md border border-border bg-surface-2 px-2.5 py-1 text-xs font-medium text-fg hover:bg-surface"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : null}
         </div>
       ) : (
-        <DayPanel
-          date={week.selectedDate}
-          slots={currentDaySlots}
-          displayMode={settings.displayMode}
-          pendingBySlotId={pending}
-          onSlotChange={handleSlotChange}
-          onSlotDelete={handleSlotDelete}
-          onSlotRetry={handleSlotRetry}
-          onAddSlot={(type) => void handleAddSlot(type)}
-          registerInputFor={registerInputFor}
-          onEndEnter={handleEndEnter}
-          onAddAnother={handleAddAnother}
-        />
+        <>
+          {loading && retryStatus ? (
+            <div
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-border bg-surface px-4 py-2.5 text-sm text-muted"
+            >
+              <span>{formatRetryStatus(retryStatus)}</span>
+              <button
+                type="button"
+                onClick={cancelReload}
+                className="rounded-md border border-border bg-surface-2 px-2.5 py-1 text-xs font-medium text-fg hover:bg-surface"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : null}
+          <DayPanel
+            date={week.selectedDate}
+            slots={currentDaySlots}
+            displayMode={settings.displayMode}
+            pendingBySlotId={pending}
+            onSlotChange={handleSlotChange}
+            onSlotDelete={handleSlotDelete}
+            onSlotRetry={handleSlotRetry}
+            onAddSlot={(type) => void handleAddSlot(type)}
+            registerInputFor={registerInputFor}
+            onEndEnter={handleEndEnter}
+            onAddAnother={handleAddAnother}
+          />
+        </>
       )}
 
       <aside

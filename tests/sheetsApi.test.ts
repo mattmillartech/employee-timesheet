@@ -4,11 +4,13 @@ import {
   batchUpdateValues,
   clearReadCache,
   deleteRow,
+  ensureSettingsTab,
   getEmployees,
   readEmployeeSlots,
   readEmployeeSlotsBatch,
   SheetsApiError,
   updateConfigOrder,
+  type RetryInfo,
 } from '@/lib/sheetsApi';
 
 const originalFetch = globalThis.fetch;
@@ -246,5 +248,140 @@ describe('readEmployeeSlotsBatch fail-fast behavior', () => {
       },
     );
     assert.equal(calls, 1);
+  });
+});
+
+describe('sheetsApi signal and onRetry forwarding', () => {
+  it('forwards signal and onRetry through readEmployeeSlots, readEmployeeSlotsBatch, getEmployees, and ensureSettingsTab', async () => {
+    const seenRetries: Array<{ fn: string; info: RetryInfo }> = [];
+    let attempt = 0;
+
+    globalThis.fetch = (async (input: string | URL) => {
+      const url = String(input);
+      attempt += 1;
+      // Fail the first attempt of each call with 429 Retry-After: 0 so onRetry fires quickly.
+      if (attempt % 2 === 1) {
+        return jsonResponse({ error: { message: 'Quota' } }, 429, { 'Retry-After': '0' });
+      }
+      if (url.includes('values:batchGet')) {
+        return jsonResponse({
+          valueRanges: [
+            {
+              range: 'alice!A1:G10',
+              values: [
+                ['date', 'day', 'slotType', 'start', 'end', 'hours', 'notes'],
+                ['2026-01-05', 'Mon', 'work', '09:00', '17:00', '8', ''],
+              ],
+            },
+          ],
+        });
+      }
+      if (url.includes('_Config')) {
+        return jsonResponse({
+          values: [
+            ['tabName', 'displayName', 'active', 'color', 'sortOrder'],
+            ['alice', 'Alice', 'TRUE', '', '1'],
+          ],
+        });
+      }
+      if (url.includes('_Settings')) {
+        return jsonResponse({
+          values: [
+            ['key', 'value'],
+            ['timezone', 'America/Toronto'],
+            ['displayMode', '24h'],
+          ],
+        });
+      }
+      return jsonResponse({
+        values: [
+          ['date', 'day', 'slotType', 'start', 'end', 'hours', 'notes'],
+          ['2026-01-05', 'Mon', 'work', '09:00', '17:00', '8', ''],
+        ],
+      });
+    }) as typeof fetch;
+
+    const slots = await readEmployeeSlots('sheet-1', 'alice', 'tok', {
+      bypassCache: true,
+      onRetry: (info) => seenRetries.push({ fn: 'readEmployeeSlots', info }),
+    });
+    assert.equal(slots.length, 1);
+
+    const batch = await readEmployeeSlotsBatch('sheet-1', ['alice'], 'tok', {
+      bypassCache: true,
+      onRetry: (info) => seenRetries.push({ fn: 'readEmployeeSlotsBatch', info }),
+    });
+    assert.equal(batch.get('alice')?.length, 1);
+
+    const employees = await getEmployees('sheet-1', 'tok', {
+      bypassCache: true,
+      onRetry: (info) => seenRetries.push({ fn: 'getEmployees', info }),
+    });
+    assert.equal(employees.length, 1);
+
+    const settings = await ensureSettingsTab('sheet-1', 'tok', {
+      onRetry: (info) => seenRetries.push({ fn: 'ensureSettingsTab', info }),
+    });
+    assert.equal(settings.timezone, 'America/Toronto');
+
+    assert.deepEqual(
+      seenRetries.map((r) => [r.fn, r.info.attempt, r.info.reason]),
+      [
+        ['readEmployeeSlots', 2, 'rate-limit'],
+        ['readEmployeeSlotsBatch', 2, 'rate-limit'],
+        ['getEmployees', 2, 'rate-limit'],
+        ['ensureSettingsTab', 2, 'rate-limit'],
+      ],
+    );
+
+    // Verify AbortSignal is forwarded and aborts in-flight reads for all four functions.
+    const abortableFetch = ((_input: string | URL, init?: RequestInit) =>
+      new Promise((_resolve, reject) => {
+        if (init?.signal?.aborted) {
+          const err = new Error('The operation was aborted');
+          err.name = 'AbortError';
+          reject(err);
+          return;
+        }
+        init?.signal?.addEventListener('abort', () => {
+          const err = new Error('The operation was aborted');
+          err.name = 'AbortError';
+          reject(err);
+        });
+      })) as typeof fetch;
+    globalThis.fetch = abortableFetch;
+
+    const calls: Array<() => Promise<unknown>> = [
+      () => {
+        const ac = new AbortController();
+        const p = readEmployeeSlots('sheet-1', 'alice', 'tok', { bypassCache: true, signal: ac.signal });
+        ac.abort();
+        return p;
+      },
+      () => {
+        const ac = new AbortController();
+        const p = readEmployeeSlotsBatch('sheet-1', ['alice'], 'tok', { bypassCache: true, signal: ac.signal });
+        ac.abort();
+        return p;
+      },
+      () => {
+        const ac = new AbortController();
+        const p = getEmployees('sheet-1', 'tok', { bypassCache: true, signal: ac.signal });
+        ac.abort();
+        return p;
+      },
+      () => {
+        const ac = new AbortController();
+        const p = ensureSettingsTab('sheet-1', 'tok', { signal: ac.signal });
+        ac.abort();
+        return p;
+      },
+    ];
+
+    for (const runCall of calls) {
+      await assert.rejects(runCall, (err: unknown) => {
+        return err instanceof Error && err.name === 'AbortError';
+      });
+    }
   });
 });

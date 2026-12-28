@@ -17,12 +17,15 @@ import {
 import type { AppSettings, DisplayMode, Employee, GoogleUserInfo, RawRow, Slot, SlotType } from '@/types';
 import { dayAbbrev, parseISODate, toISODate } from './dateUtils';
 import { calculateHours, isValidHHMM, normalizeStoredTime } from './timeUtils';
-import { resilientFetch, SheetsApiError } from './resilientFetch';
+import { resilientFetch, SheetsApiError, type RetryInfo } from './resilientFetch';
 
 export { SheetsApiError };
+export type { RetryInfo };
 
 export type ReadOptions = {
   bypassCache?: boolean;
+  signal?: AbortSignal;
+  onRetry?: (info: RetryInfo) => void;
 };
 
 // Simple in-memory read cache to reduce Sheets API read quota pressure.
@@ -103,6 +106,7 @@ async function sheetsFetch<T>(
   url: string,
   token: string,
   init?: RequestInit,
+  onRetry?: (info: RetryInfo) => void,
 ): Promise<T> {
   return resilientFetch<T>(
     url,
@@ -114,7 +118,7 @@ async function sheetsFetch<T>(
         ...(init?.headers ?? {}),
       },
     },
-    { serviceName: 'Google Sheets' },
+    { serviceName: 'Google Sheets', onRetry },
   );
 }
 
@@ -184,9 +188,15 @@ export async function readTab(
   tabName: string,
   token: string,
   range?: string,
+  options?: ReadOptions,
 ): Promise<RawRow[]> {
   const url = `${SHEETS_API_BASE}/${sheetId}/values/${encodeRange(tabName, range ?? 'A:Z')}`;
-  const data = await sheetsFetch<{ values?: RawRow[] }>(url, token);
+  const data = await sheetsFetch<{ values?: RawRow[] }>(
+    url,
+    token,
+    options?.signal ? { signal: options.signal } : undefined,
+    options?.onRetry,
+  );
   return data.values ?? [];
 }
 
@@ -334,11 +344,17 @@ export async function batchGetValues(
   sheetId: string,
   ranges: readonly string[],
   token: string,
+  options?: ReadOptions,
 ): Promise<Array<{ range: string; values: RawRow[] }>> {
   if (ranges.length === 0) return [];
   const params = ranges.map((r) => `ranges=${encodeURIComponent(r)}`).join('&');
   const url = `${SHEETS_API_BASE}/${sheetId}/values:batchGet?${params}`;
-  const data = await sheetsFetch<{ valueRanges?: Array<{ range?: string; values?: RawRow[] }> }>(url, token);
+  const data = await sheetsFetch<{ valueRanges?: Array<{ range?: string; values?: RawRow[] }> }>(
+    url,
+    token,
+    options?.signal ? { signal: options.signal } : undefined,
+    options?.onRetry,
+  );
   return (data.valueRanges ?? []).map((vr) => ({
     range: vr.range ?? '',
     values: vr.values ?? [],
@@ -367,7 +383,7 @@ export async function getEmployees(
     if (cached) return cached;
   }
 
-  const values = await readTab(sheetId, CONFIG_TAB_NAME, token, CONFIG_RANGE);
+  const values = await readTab(sheetId, CONFIG_TAB_NAME, token, CONFIG_RANGE, options);
   if (values.length <= 1) {
     setInCache(key, []);
     return [];
@@ -669,7 +685,7 @@ export async function readEmployeeSlots(
     if (cached) return cached;
   }
 
-  const values = await readTab(sheetId, tabName, token, EMPLOYEE_RANGE);
+  const values = await readTab(sheetId, tabName, token, EMPLOYEE_RANGE, options);
   if (values.length <= 1) {
     setInCache(key, []);
     return [];
@@ -732,10 +748,10 @@ export async function readEmployeeSlotsBatch(
   const rangeSpecs = missing.map((tab) => `${tab}!${EMPLOYEE_RANGE}`);
   let batchResults: Awaited<ReturnType<typeof batchGetValues>>;
   try {
-    batchResults = await batchGetValues(sheetId, rangeSpecs, token);
+    batchResults = await batchGetValues(sheetId, rangeSpecs, token, options);
   } catch (err) {
     if (!(err instanceof SheetsApiError) || err.status !== 400) throw err;
-    const props = await listSheetProperties(sheetId, token);
+    const props = await listSheetProperties(sheetId, token, options);
     const titles = new Set((props.sheets ?? []).map((s) => s.properties?.title));
     const present = tabNames.filter((tab) => titles.has(tab));
     if (present.length === tabNames.length) throw err;
@@ -845,11 +861,12 @@ const DEFAULT_SETTINGS: AppSettings = {
 export async function ensureSettingsTab(
   sheetId: string,
   token: string,
+  options?: ReadOptions,
 ): Promise<AppSettings> {
   // Fast path — does the tab exist?
   let existingRows: RawRow[] | null = null;
   try {
-    existingRows = await readTab(sheetId, SETTINGS_TAB_NAME, token, SETTINGS_RANGE);
+    existingRows = await readTab(sheetId, SETTINGS_TAB_NAME, token, SETTINGS_RANGE, options);
   } catch (err) {
     if (!(err instanceof SheetsApiError && err.status === 400)) throw err;
   }
@@ -967,9 +984,15 @@ type SpreadsheetProperties = {
 async function listSheetProperties(
   sheetId: string,
   token: string,
+  options?: ReadOptions,
 ): Promise<SpreadsheetProperties> {
   const url = `${SHEETS_API_BASE}/${sheetId}?fields=sheets(properties(sheetId,title,index))`;
-  const props = await sheetsFetch<SpreadsheetProperties>(url, token);
+  const props = await sheetsFetch<SpreadsheetProperties>(
+    url,
+    token,
+    options?.signal ? { signal: options.signal } : undefined,
+    options?.onRetry,
+  );
   populateSheetIdCache(sheetId, props);
   return props;
 }
