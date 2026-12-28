@@ -74,14 +74,16 @@ export function SettingsPage(): JSX.Element {
       : 1;
     await run((t) => createEmployeeTab(sheetId, tabName, displayName, t, nextSort));
     toast.success(`Added ${displayName}`);
-    await refreshEmployees();
-    await syncDashboardTab([...employees.filter((e) => e.active), {
-      tabName,
-      displayName,
-      active: true,
-      color: '',
-      sortOrder: nextSort,
-    }]);
+    await Promise.all([
+      refreshEmployees(),
+      syncDashboardTab([...employees.filter((e) => e.active), {
+        tabName,
+        displayName,
+        active: true,
+        color: '',
+        sortOrder: nextSort,
+      }]),
+    ]);
   };
 
   const handleEditEmployee = (emp: Employee): void => {
@@ -96,26 +98,20 @@ export function SettingsPage(): JSX.Element {
   ): Promise<void> => {
     const updated = await run((t) => renameEmployee(sheetId, oldTabName, newTabName, newDisplayName, t));
     toast.success(`Updated ${updated.displayName}`);
-    await refreshEmployees();
-    // Rebuild dashboard (tab rename affects _AllSlots formulas)
-    const nextActive = employees
-      .map((e) => (e.tabName === oldTabName ? updated : e))
-      .filter((e) => e.active);
-    await syncDashboardTab(nextActive);
+    if (updated.tabName !== oldTabName) {
+      // Rebuild dashboard (tab rename affects _AllSlots formulas)
+      const nextActive = employees
+        .map((e) => (e.tabName === oldTabName ? updated : e))
+        .filter((e) => e.active);
+      await Promise.all([refreshEmployees(), syncDashboardTab(nextActive)]);
+    } else {
+      await refreshEmployees();
+    }
   };
 
   const handleReorder = async (orderedTabNames: string[]): Promise<void> => {
     await run((t) => updateConfigOrder(sheetId, orderedTabNames, t));
     await refreshEmployees();
-    await syncDashboardTab(
-      orderedTabNames
-        .map((tab, i) => {
-          const found = employees.find((e) => e.tabName === tab);
-          if (!found) return null;
-          return { ...found, sortOrder: i + 1 };
-        })
-        .filter((e): e is Employee => e !== null && e.active),
-    );
   };
 
   const handleToggleActive = async (tabName: string, nextActive: boolean): Promise<void> => {
@@ -124,12 +120,14 @@ export function SettingsPage(): JSX.Element {
     const updated: Employee = { ...target, active: nextActive };
     await run((t) => updateEmployee(sheetId, updated, t));
     toast.success(nextActive ? `${target.displayName} active` : `${target.displayName} hidden`);
-    await refreshEmployees();
-    await syncDashboardTab(
-      employees
-        .map((e) => (e.tabName === tabName ? updated : e))
-        .filter((e) => e.active),
-    );
+    await Promise.all([
+      refreshEmployees(),
+      syncDashboardTab(
+        employees
+          .map((e) => (e.tabName === tabName ? updated : e))
+          .filter((e) => e.active),
+      ),
+    ]);
   };
 
   const handleTimezoneChange = async (tz: string): Promise<void> => {
