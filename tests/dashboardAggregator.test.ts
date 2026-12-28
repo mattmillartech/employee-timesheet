@@ -304,6 +304,112 @@ describe('dashboardAggregator.aggregate', () => {
       assert.deepEqual(y2024.rows[0]!.cells, [0, 7.5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8]);
       assert.equal(y2024.grandTotal, 15.5);
     });
+
+    it('sums multi-employee columnTotals and supports single-employee scope in month and year views', () => {
+      const alice = makeEmployee({ tabName: 'alice', displayName: 'Alice', sortOrder: 1 });
+      const bob = makeEmployee({ tabName: 'bob', displayName: 'Bob', sortOrder: 2 });
+      const inactive = makeEmployee({ tabName: 'charlie', displayName: 'Charlie', active: false, sortOrder: 0 });
+
+      const slotsByEmployee = new Map<string, Slot[]>([
+        [
+          'alice',
+          [
+            makeSlot({ date: '2025-04-02', hours: 4 }), // Apr week 0, month 3
+            makeSlot({ date: '2025-04-14', hours: 8 }), // Apr week 2, month 3
+            makeSlot({ date: '2025-07-10', hours: 6 }), // month 6
+          ],
+        ],
+        [
+          'bob',
+          [
+            makeSlot({ date: '2025-04-03', hours: 3.5 }), // Apr week 0, month 3
+            makeSlot({ date: '2025-04-28', hours: 5 }), // Apr week 4, month 3
+            makeSlot({ date: '2025-01-15', hours: 7 }), // month 0
+            makeSlot({ date: '2025-07-11', hours: 2.5 }), // month 6
+          ],
+        ],
+        [
+          'charlie',
+          [
+            makeSlot({ date: '2025-04-15', hours: 9 }), // Apr week 2, month 3
+            makeSlot({ date: '2025-11-20', hours: 5 }), // month 10
+          ],
+        ],
+      ]);
+
+      const employees = [bob, inactive, alice];
+      const anchor = new Date(2025, 3, 15);
+
+      const monthAll = aggregate({
+        employees,
+        slotsByEmployee,
+        range: 'month',
+        anchor,
+        scope: { kind: 'all' },
+      });
+      assert.equal(monthAll.kind, 'month');
+      assert.deepEqual(
+        monthAll.rows.map((r) => r.employee.tabName),
+        ['alice', 'bob'],
+      );
+      assert.deepEqual(monthAll.rows[0]!.cells, [4, 0, 8, 0, 0]);
+      assert.equal(monthAll.rows[0]!.rowTotal, 12);
+      assert.deepEqual(monthAll.rows[1]!.cells, [3.5, 0, 0, 0, 5]);
+      assert.equal(monthAll.rows[1]!.rowTotal, 8.5);
+      assert.deepEqual(monthAll.columnTotals, [7.5, 0, 8, 0, 5]);
+      assert.equal(monthAll.grandTotal, 20.5);
+
+      const monthSingle = aggregate({
+        employees,
+        slotsByEmployee,
+        range: 'month',
+        anchor,
+        scope: { kind: 'employee', tabName: 'charlie' },
+      });
+      assert.equal(monthSingle.kind, 'month');
+      assert.deepEqual(
+        monthSingle.rows.map((r) => r.employee.tabName),
+        ['charlie'],
+      );
+      assert.deepEqual(monthSingle.rows[0]!.cells, [0, 0, 9, 0, 0]);
+      assert.deepEqual(monthSingle.columnTotals, [0, 0, 9, 0, 0]);
+      assert.equal(monthSingle.grandTotal, 9);
+
+      const yearAll = aggregate({
+        employees,
+        slotsByEmployee,
+        range: 'year',
+        anchor,
+        scope: { kind: 'all' },
+      });
+      assert.equal(yearAll.kind, 'year');
+      assert.deepEqual(
+        yearAll.rows.map((r) => r.employee.tabName),
+        ['alice', 'bob'],
+      );
+      assert.deepEqual(yearAll.rows[0]!.cells, [0, 0, 0, 12, 0, 0, 6, 0, 0, 0, 0, 0]);
+      assert.equal(yearAll.rows[0]!.rowTotal, 18);
+      assert.deepEqual(yearAll.rows[1]!.cells, [7, 0, 0, 8.5, 0, 0, 2.5, 0, 0, 0, 0, 0]);
+      assert.equal(yearAll.rows[1]!.rowTotal, 18);
+      assert.deepEqual(yearAll.columnTotals, [7, 0, 0, 20.5, 0, 0, 8.5, 0, 0, 0, 0, 0]);
+      assert.equal(yearAll.grandTotal, 36);
+
+      const yearSingle = aggregate({
+        employees,
+        slotsByEmployee,
+        range: 'year',
+        anchor,
+        scope: { kind: 'employee', tabName: 'charlie' },
+      });
+      assert.equal(yearSingle.kind, 'year');
+      assert.deepEqual(
+        yearSingle.rows.map((r) => r.employee.tabName),
+        ['charlie'],
+      );
+      assert.deepEqual(yearSingle.rows[0]!.cells, [0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 5, 0]);
+      assert.deepEqual(yearSingle.columnTotals, [0, 0, 0, 9, 0, 0, 0, 0, 0, 0, 5, 0]);
+      assert.equal(yearSingle.grandTotal, 14);
+    });
   });
 
   describe('all-time view', () => {

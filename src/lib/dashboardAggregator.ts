@@ -60,10 +60,7 @@ export type WeekView = {
   grandTotal: number;
 };
 
-/** Month view model: one row per employee, weeks-in-month columns with totals only. */
-export type MonthView = {
-  kind: 'month';
-  weekStartsISO: string[]; // Sundays anchoring each displayed week
+type NumericMatrix = {
   rows: Array<{
     employee: Employee;
     cells: number[];
@@ -73,17 +70,16 @@ export type MonthView = {
   grandTotal: number;
 };
 
+/** Month view model: one row per employee, weeks-in-month columns with totals only. */
+export type MonthView = NumericMatrix & {
+  kind: 'month';
+  weekStartsISO: string[]; // Sundays anchoring each displayed week
+};
+
 /** Year view model: one row per employee, 12 month columns with totals. */
-export type YearView = {
+export type YearView = NumericMatrix & {
   kind: 'year';
   monthLabels: string[]; // length 12 — "Jan", "Feb", ...
-  rows: Array<{
-    employee: Employee;
-    cells: number[];
-    rowTotal: number;
-  }>;
-  columnTotals: number[];
-  grandTotal: number;
 };
 
 /** All-time view model: one row per employee with grand totals and bounds. */
@@ -192,6 +188,45 @@ function aggregateWeek(input: AggregatorInput): WeekView {
   };
 }
 
+function aggregateNumericMatrix(
+  input: AggregatorInput,
+  columnCount: number,
+  startISO: string,
+  endISO: string,
+  resolveColumnIndex: (date: string) => number,
+): NumericMatrix {
+  const columnTotals: number[] = Array.from({ length: columnCount }, () => 0);
+  const scoped = employeesInScope(input.employees, input.scope);
+
+  const rows = scoped.map((employee) => {
+    const slots = input.slotsByEmployee.get(employee.tabName) ?? [];
+    const cells: number[] = Array.from({ length: columnCount }, () => 0);
+
+    for (let i = 0; i < slots.length; i++) {
+      const s = slots[i];
+      if (!s) continue;
+      const date = s.date;
+      if (date < startISO || date > endISO || date.length !== 10) continue;
+      const colIdx = resolveColumnIndex(date);
+      if (colIdx < 0 || colIdx >= columnCount) continue;
+      cells[colIdx] = (cells[colIdx] ?? 0) + s.hours;
+    }
+
+    let rowTotal = 0;
+    for (let i = 0; i < columnCount; i++) {
+      const v = cells[i] ?? 0;
+      rowTotal += v;
+      columnTotals[i] = (columnTotals[i] ?? 0) + v;
+    }
+
+    return { employee, cells, rowTotal };
+  });
+
+  const grandTotal = columnTotals.reduce((s, v) => s + v, 0);
+
+  return { rows, columnTotals, grandTotal };
+}
+
 function aggregateMonth(input: AggregatorInput): MonthView {
   const monthStart = startOfMonth(input.anchor);
   const monthEnd = endOfMonth(input.anchor);
@@ -214,46 +249,24 @@ function aggregateMonth(input: AggregatorInput): MonthView {
     dayToWeekIndex[d] = ((firstDayOfWeek + d - 1) / 7) | 0;
   }
 
-  const weekCount = weekStartsISO.length;
-  const columnTotals: number[] = Array.from({ length: weekCount }, () => 0);
-  const scoped = employeesInScope(input.employees, input.scope);
-
-  const rows = scoped.map((employee) => {
-    const slots = input.slotsByEmployee.get(employee.tabName) ?? [];
-    const cells: number[] = Array.from({ length: weekCount }, () => 0);
-
-    for (let i = 0; i < slots.length; i++) {
-      const s = slots[i];
-      if (!s) continue;
-      const date = s.date;
-      // Range check against [monthStartISO, monthEndISO] clips spillover days and
-      // guarantees the YYYY-MM- prefix matches the target month.
-      if (date < monthStartISO || date > monthEndISO || date.length !== 10) continue;
+  // Range check against [monthStartISO, monthEndISO] clips spillover days and
+  // guarantees the YYYY-MM- prefix matches the target month.
+  const matrix = aggregateNumericMatrix(
+    input,
+    weekStartsISO.length,
+    monthStartISO,
+    monthEndISO,
+    (date) => {
       const day = parseTwoDigits(date, 8);
-      if (day < 1 || day > lastDay) continue;
-      const colIdx = dayToWeekIndex[day];
-      if (colIdx === undefined) continue;
-      cells[colIdx] = (cells[colIdx] ?? 0) + s.hours;
-    }
-
-    let rowTotal = 0;
-    for (let i = 0; i < weekCount; i++) {
-      const v = cells[i] ?? 0;
-      rowTotal += v;
-      columnTotals[i] = (columnTotals[i] ?? 0) + v;
-    }
-
-    return { employee, cells, rowTotal };
-  });
-
-  const grandTotal = columnTotals.reduce((s, v) => s + v, 0);
+      if (day < 1 || day > lastDay) return -1;
+      return dayToWeekIndex[day] ?? -1;
+    },
+  );
 
   return {
     kind: 'month',
     weekStartsISO,
-    rows,
-    columnTotals,
-    grandTotal,
+    ...matrix,
   };
 }
 
@@ -264,49 +277,30 @@ function aggregateYear(input: AggregatorInput): YearView {
   const leap = isLeapYear(year);
   const yearStartISO = toISODate(yearStart);
   const yearEndISO = toISODate(yearEnd);
-  const scoped = employeesInScope(input.employees, input.scope);
   const monthLabels = Array.from({ length: 12 }, (_, i) =>
     format(new Date(year, i, 1), 'MMM'),
   );
-  const columnTotals: number[] = Array.from({ length: 12 }, () => 0);
 
-  const rows = scoped.map((employee) => {
-    const slots = input.slotsByEmployee.get(employee.tabName) ?? [];
-    const cells: number[] = Array.from({ length: 12 }, () => 0);
-
-    for (let i = 0; i < slots.length; i++) {
-      const s = slots[i];
-      if (!s) continue;
-      const date = s.date;
-      // Range check against [yearStartISO, yearEndISO] guarantees the YYYY- prefix.
-      if (date < yearStartISO || date > yearEndISO || date.length !== 10) continue;
-      if (date.charCodeAt(7) !== 45) continue;
+  // Range check against [yearStartISO, yearEndISO] guarantees the YYYY- prefix.
+  const matrix = aggregateNumericMatrix(
+    input,
+    12,
+    yearStartISO,
+    yearEndISO,
+    (date) => {
+      if (date.charCodeAt(7) !== 45) return -1;
       const month = parseTwoDigits(date, 5);
-      if (month < 1 || month > 12) continue;
+      if (month < 1 || month > 12) return -1;
       const day = parseTwoDigits(date, 8);
-      if (day < 1 || day > maxDaysInMonth(month, leap)) continue;
-      const idx = month - 1;
-      cells[idx] = (cells[idx] ?? 0) + s.hours;
-    }
-
-    let rowTotal = 0;
-    for (let i = 0; i < 12; i++) {
-      const v = cells[i] ?? 0;
-      rowTotal += v;
-      columnTotals[i] = (columnTotals[i] ?? 0) + v;
-    }
-
-    return { employee, cells, rowTotal };
-  });
-
-  const grandTotal = columnTotals.reduce((s, v) => s + v, 0);
+      if (day < 1 || day > maxDaysInMonth(month, leap)) return -1;
+      return month - 1;
+    },
+  );
 
   return {
     kind: 'year',
     monthLabels,
-    rows,
-    columnTotals,
-    grandTotal,
+    ...matrix,
   };
 }
 
