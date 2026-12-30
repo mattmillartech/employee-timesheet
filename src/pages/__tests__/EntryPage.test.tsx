@@ -34,11 +34,27 @@ const EMPLOYEES: Employee[] = [
   { tabName: 'bob', displayName: 'Bob', active: true, color: '#10b981', sortOrder: 2 },
 ];
 
-const mockRun = vi.fn(<T,>(fn: (token: string) => Promise<T>): Promise<T> => fn('test-token'));
+let mockAuthEmail: string | null = 'alice@example.com';
+let mockAuthToken = 'test-token';
+let mockSheetId = 'sheet-123';
+
+const mockRun = vi.fn(<T,>(fn: (token: string) => Promise<T>): Promise<T> => fn(mockAuthToken));
+
+vi.mock('@/contexts/AuthContext', () => ({
+  useAuth: () => ({
+    status: mockAuthEmail ? ('signed-in' as const) : ('signed-out' as const),
+    email: mockAuthEmail,
+    expiresAt: Date.now() + 3_600_000,
+    error: null,
+    signIn: vi.fn(),
+    signOut: vi.fn(),
+    getToken: vi.fn(async () => mockAuthToken),
+  }),
+}));
 
 vi.mock('@/contexts/SheetContext', () => ({
   useSheet: () => ({
-    sheetId: 'sheet-123',
+    sheetId: mockSheetId,
     activeEmployees: EMPLOYEES,
     settings: { timezone: 'America/Los_Angeles', displayMode: '24h' as const },
     status: 'ready' as const,
@@ -56,8 +72,13 @@ vi.mock('sonner', () => ({
   },
 }));
 
+import { toast } from 'sonner';
 import { EntryPage } from '../EntryPage';
-import { resetEntryDraftStore } from '@/lib/entryDraftStore';
+import {
+  getEntryDraftSession,
+  hasPendingEntryWrites,
+  resetEntryDraftStore,
+} from '@/lib/entryDraftStore';
 import { SheetsApiError } from '@/lib/sheetsApi';
 import { calculateHours } from '@/lib/timeUtils';
 
@@ -102,6 +123,9 @@ function sheetRow(rowIndex: number, start: string, end: string, date = '2026-12-
 
 describe('EntryPage slot sync and performance', () => {
   beforeEach(() => {
+    mockAuthEmail = 'alice@example.com';
+    mockAuthToken = 'test-token';
+    mockSheetId = 'sheet-123';
     resetEntryDraftStore();
     mockAppendRows.mockReset();
     mockUpdateRow.mockReset();
@@ -109,6 +133,8 @@ describe('EntryPage slot sync and performance', () => {
     mockReadEmployeeSlots.mockReset();
     mockReadEmployeeRow.mockReset();
     mockRun.mockClear();
+    vi.mocked(toast.error).mockClear();
+    vi.mocked(toast.success).mockClear();
   });
 
   afterEach(() => {
@@ -918,5 +944,177 @@ describe('EntryPage slot sync and performance', () => {
     const describedBy = retryBtn.getAttribute('aria-describedby');
     expect(describedBy).toBeTruthy();
     expect(alert.id).toBe(describedBy);
+  });
+
+  it('quarantines an unresolved write and queued follow-up on sign-out/account switch (same list/slot key) on late success without sending new auth or contaminating UI/cache', async () => {
+    const aliceRow = sheetRow(2, '07:00', '15:00');
+    const bobRow = sheetRow(2, '07:00', '14:00');
+    expect(aliceRow.slotId).toBe(bobRow.slotId);
+
+    const aliceUpdateDef = deferred<void>();
+    mockAuthEmail = 'alice@example.com';
+    mockAuthToken = 'token-alice';
+    mockReadEmployeeSlots.mockResolvedValueOnce([aliceRow]);
+    mockReadEmployeeRow.mockResolvedValueOnce(aliceRow);
+    mockUpdateRow.mockReturnValueOnce(aliceUpdateDef.promise);
+
+    const aliceView = renderEntryPage('/entry?date=2026-12-20');
+    const aliceEnd = await screen.findByLabelText('Work end time');
+    expect((aliceEnd as HTMLInputElement).value).toBe('15:00');
+
+    // Start Alice's write (unresolved) and queue a follow-up delete behind it on the same list/slot
+    fireEvent.focus(aliceEnd);
+    fireEvent.change(aliceEnd, { target: { value: '1600' } });
+    fireEvent.blur(aliceEnd);
+    await waitFor(() => expect(mockUpdateRow).toHaveBeenCalledTimes(1));
+    expect(mockUpdateRow.mock.calls[0]![4]).toBe('token-alice');
+
+    fireEvent.click(screen.getByLabelText('Delete work slot'));
+    expect(hasPendingEntryWrites()).toBe(true);
+
+    // Sign out Alice and sign in Bob on the EXACT SAME sheetId, tabName ('alice'), and slotId
+    aliceView.unmount();
+    resetEntryDraftStore({ userEmail: 'bob@example.com', sheetId: 'sheet-123' });
+    mockAuthEmail = 'bob@example.com';
+    mockAuthToken = 'token-bob';
+    mockReadEmployeeSlots.mockResolvedValueOnce([bobRow]);
+
+    // Bob's session has no pending writes and loads immediately without waiting on Alice's unresolved write
+    expect(hasPendingEntryWrites()).toBe(false);
+    renderEntryPage('/entry?date=2026-12-20');
+    const bobEnd = await screen.findByLabelText('Work end time');
+    expect((bobEnd as HTMLInputElement).value).toBe('14:00');
+
+    // Late success of Alice's unresolved updateRow must NOT trigger Alice's queued delete with Bob's auth
+    // and must NOT contaminate Bob's UI or entryDraftSession maps
+    await act(async () => {
+      aliceUpdateDef.resolve(undefined);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(mockDeleteRow).not.toHaveBeenCalled();
+    expect(mockUpdateRow).toHaveBeenCalledTimes(1);
+    expect((screen.getByLabelText('Work end time') as HTMLInputElement).value).toBe('14:00');
+
+    const bobSession = getEntryDraftSession();
+    expect(bobSession.userEmail).toBe('bob@example.com');
+    const listKey = 'sheet-123::alice';
+    const entryKeyStr = `${listKey}::${bobRow.slotId}`;
+    expect(bobSession.lists.get(listKey)?.[0]?.end).toBe('14:00');
+    expect(bobSession.base.get(entryKeyStr)?.end).toBe('14:00');
+    expect(bobSession.tried.size).toBe(0);
+    expect(bobSession.sent.size).toBe(0);
+    expect(bobSession.failed.size).toBe(0);
+    expect(bobSession.deleted.size).toBe(0);
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it('quarantines an unresolved write on sign-out/account switch (same list/slot key) on late failure and preserves Bob in-session retries', async () => {
+    const aliceRow = sheetRow(2, '07:00', '15:00');
+    const bobRow = sheetRow(2, '07:00', '14:00');
+
+    const aliceUpdateDef = deferred<void>();
+    mockAuthEmail = 'alice@example.com';
+    mockAuthToken = 'token-alice';
+    mockReadEmployeeSlots.mockResolvedValueOnce([aliceRow]);
+    mockReadEmployeeRow.mockResolvedValueOnce(aliceRow);
+    mockUpdateRow.mockReturnValueOnce(aliceUpdateDef.promise);
+
+    const aliceView = renderEntryPage('/entry?date=2026-12-20');
+    const aliceEnd = await screen.findByLabelText('Work end time');
+
+    fireEvent.focus(aliceEnd);
+    fireEvent.change(aliceEnd, { target: { value: '1630' } });
+    fireEvent.blur(aliceEnd);
+    await waitFor(() => expect(mockUpdateRow).toHaveBeenCalledTimes(1));
+
+    // Sign out Alice and sign in Bob on the same sheet/tab/slot
+    aliceView.unmount();
+    resetEntryDraftStore({ userEmail: 'bob@example.com', sheetId: 'sheet-123' });
+    mockAuthEmail = 'bob@example.com';
+    mockAuthToken = 'token-bob';
+    mockReadEmployeeSlots.mockResolvedValueOnce([bobRow]);
+
+    renderEntryPage('/entry?date=2026-12-20');
+    const bobEnd = await screen.findByLabelText('Work end time');
+    expect((bobEnd as HTMLInputElement).value).toBe('14:00');
+
+    // Late rejection of Alice's unresolved write must not create a failure/alert/toast in Bob's session
+    await act(async () => {
+      aliceUpdateDef.reject(new SheetsApiError(500, 'alice late failure'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByRole('button', { name: /retry/i })).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(getEntryDraftSession().failed.size).toBe(0);
+    expect(hasPendingEntryWrites()).toBe(false);
+
+    // Bob's own in-session edit -> failure -> retry still works cleanly
+    mockReadEmployeeRow.mockResolvedValue(bobRow);
+    mockUpdateRow
+      .mockRejectedValueOnce(new SheetsApiError(503, 'bob transient error'))
+      .mockResolvedValueOnce(undefined);
+
+    fireEvent.focus(bobEnd);
+    fireEvent.change(bobEnd, { target: { value: '1530' } });
+    fireEvent.blur(bobEnd);
+
+    const retryBtn = await screen.findByRole('button', { name: /retry/i });
+    expect(screen.getByRole('alert').textContent).toContain('bob transient error');
+    expect(hasPendingEntryWrites()).toBe(true);
+
+    fireEvent.click(retryBtn);
+    await waitFor(() => expect(screen.queryByRole('button', { name: /retry/i })).toBeNull());
+    expect(mockUpdateRow).toHaveBeenCalledTimes(3);
+    expect(mockUpdateRow.mock.calls[2]![4]).toBe('token-bob');
+    expect(mockUpdateRow.mock.calls[2]![3]).toContain("'15:30");
+    expect(hasPendingEntryWrites()).toBe(false);
+  });
+
+  it('does not send a stale write with new auth when lookUp resolves after sign-out/account switch', async () => {
+    const aliceRow = sheetRow(2, '07:00', '15:00');
+    const bobRow = sheetRow(2, '07:00', '14:00');
+
+    const aliceLookupDef = deferred<Slot | null>();
+    mockAuthEmail = 'alice@example.com';
+    mockAuthToken = 'token-alice';
+    mockReadEmployeeSlots.mockResolvedValueOnce([aliceRow]);
+    mockReadEmployeeRow.mockReturnValueOnce(aliceLookupDef.promise);
+
+    const aliceView = renderEntryPage('/entry?date=2026-12-20');
+    const aliceEnd = await screen.findByLabelText('Work end time');
+
+    fireEvent.focus(aliceEnd);
+    fireEvent.change(aliceEnd, { target: { value: '1700' } });
+    fireEvent.blur(aliceEnd);
+    await waitFor(() => expect(mockReadEmployeeRow).toHaveBeenCalledTimes(1));
+
+    // Switch to Bob before Alice's lookUp resolves
+    aliceView.unmount();
+    resetEntryDraftStore({ userEmail: 'bob@example.com', sheetId: 'sheet-123' });
+    mockAuthEmail = 'bob@example.com';
+    mockAuthToken = 'token-bob';
+    mockReadEmployeeSlots.mockResolvedValueOnce([bobRow]);
+
+    renderEntryPage('/entry?date=2026-12-20');
+    const bobEnd = await screen.findByLabelText('Work end time');
+    expect((bobEnd as HTMLInputElement).value).toBe('14:00');
+
+    // Now Alice's lookUp resolves: writeSlot must abort before calling updateRow with Bob's token
+    await act(async () => {
+      aliceLookupDef.resolve(aliceRow);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(mockUpdateRow).not.toHaveBeenCalled();
+    expect((screen.getByLabelText('Work end time') as HTMLInputElement).value).toBe('14:00');
+    const bobSession = getEntryDraftSession();
+    expect(bobSession.base.get(`sheet-123::alice::${bobRow.slotId}`)?.end).toBe('14:00');
+    expect(toast.error).not.toHaveBeenCalled();
   });
 });

@@ -2,10 +2,9 @@ import { MemoryRouter } from 'react-router';
 import { cleanup, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  entryDraftStore,
+  getEntryDraftSession,
   hasPendingEntryWrites,
   resetEntryDraftStore,
-  tabWriteQueue,
 } from '@/lib/entryDraftStore';
 
 vi.mock('@/contexts/AuthContext', () => ({
@@ -45,6 +44,8 @@ describe('App beforeunload guard', () => {
       </MemoryRouter>,
     );
 
+    const session = getEntryDraftSession();
+
     // Clean state: no queued or failed writes -> unload is not blocked
     expect(hasPendingEntryWrites()).toBe(false);
     expect(dispatchBeforeUnload().defaultPrevented).toBe(false);
@@ -54,7 +55,7 @@ describe('App beforeunload guard', () => {
     const gate = new Promise<void>((res) => {
       release = res;
     });
-    const queuedTask = tabWriteQueue.enqueue('sheet-123::alice', () => gate);
+    const queuedTask = session.queue.enqueue('sheet-123::alice', () => gate);
     expect(hasPendingEntryWrites()).toBe(true);
     expect(dispatchBeforeUnload().defaultPrevented).toBe(true);
 
@@ -65,7 +66,7 @@ describe('App beforeunload guard', () => {
     expect(dispatchBeforeUnload().defaultPrevented).toBe(false);
 
     // Failed write -> unload is blocked
-    entryDraftStore.failed.set('sheet-123::alice::slot-1', {
+    session.failed.set('sheet-123::alice::slot-1', {
       op: 'save',
       message: 'network error',
     });
@@ -73,8 +74,34 @@ describe('App beforeunload guard', () => {
     expect(dispatchBeforeUnload().defaultPrevented).toBe(true);
 
     // Failure cleared after Retry succeeds -> unload is allowed again
-    entryDraftStore.failed.delete('sheet-123::alice::slot-1');
+    session.failed.delete('sheet-123::alice::slot-1');
     expect(hasPendingEntryWrites()).toBe(false);
     expect(dispatchBeforeUnload().defaultPrevented).toBe(false);
+  });
+
+  it('immediately clears beforeunload blocking when resetEntryDraftStore quarantines an unresolved write', async () => {
+    render(
+      <MemoryRouter initialEntries={['/']}>
+        <App />
+      </MemoryRouter>,
+    );
+
+    const session = getEntryDraftSession();
+    let release!: () => void;
+    const gate = new Promise<void>((res) => {
+      release = res;
+    });
+    const queuedTask = session.queue.enqueue('sheet-123::alice', () => gate);
+    expect(hasPendingEntryWrites()).toBe(true);
+    expect(dispatchBeforeUnload().defaultPrevented).toBe(true);
+
+    // Sign-out / session reset rotates to a fresh queue even while old promise is unresolved
+    resetEntryDraftStore();
+    expect(hasPendingEntryWrites()).toBe(false);
+    expect(dispatchBeforeUnload().defaultPrevented).toBe(false);
+
+    release();
+    await queuedTask;
+    expect(hasPendingEntryWrites()).toBe(false);
   });
 });

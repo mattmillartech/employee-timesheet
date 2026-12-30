@@ -27,6 +27,7 @@ import {
   writeAppSetting,
 } from '@/lib/sheetsApi';
 import { listAppTimesheets, readAppPrefs, writeAppPrefs } from '@/lib/driveApi';
+import { bindEntryDraftSession } from '@/lib/entryDraftStore';
 import type { AppSettings, DisplayMode, Employee } from '@/types';
 
 type Status = 'idle' | 'loading' | 'provisioning' | 'ready' | 'error';
@@ -113,6 +114,9 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
 
   const setSheetId = useCallback(
     (id: string) => {
+      if (id) {
+        bindEntryDraftSession({ userEmail: email, sheetId: id });
+      }
       setSheetIdState(id);
       if (email) {
         persistSheetIdForUser(email, id);
@@ -356,6 +360,13 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authStatus, email]);
+
+  // Keep the entry draft session bound to the active (user, sheet) identity so
+  // switching sheets quarantines any unresolved drafts/writes from the prior sheet.
+  useEffect(() => {
+    if (authStatus !== 'signed-in' || !sheetId) return;
+    bindEntryDraftSession({ userEmail: email, sheetId });
+  }, [authStatus, email, sheetId]);
 
   // Re-run loadAll whenever sheetId changes while signed in.
   useEffect(() => {
