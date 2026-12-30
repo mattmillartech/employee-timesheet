@@ -16,6 +16,7 @@ import {
   TOKEN_EXPIRY_BUFFER_MS,
   TOKEN_PROACTIVE_REFRESH_MS,
 } from '@/lib/constants';
+import { resetEntryDraftStore } from '@/lib/entryDraftStore';
 import { fetchUserInfo } from '@/lib/sheetsApi';
 
 export type AuthStatus =
@@ -239,8 +240,12 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
         tokenExpiresAtRef.current = null;
         emailRef.current = null;
         clearStoredSession();
+        resetEntryDraftStore();
         setState({ status: 'unauthorized', email, expiresAt: null, error: null });
         return;
+      }
+      if (emailRef.current && emailRef.current !== email) {
+        resetEntryDraftStore();
       }
       emailRef.current = email;
       persistCurrent();
@@ -275,6 +280,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
     tokenExpiresAtRef.current = null;
     emailRef.current = null;
     clearStoredSession();
+    resetEntryDraftStore();
     setState({ status: 'signed-out', email: null, expiresAt: null, error: null });
   }, []);
 
@@ -306,6 +312,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
         tokenExpiresAtRef.current = null;
         emailRef.current = null;
         clearStoredSession();
+        resetEntryDraftStore();
         setState({
           status: 'signed-out',
           email: null,

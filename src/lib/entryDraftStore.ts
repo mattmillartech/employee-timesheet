@@ -34,7 +34,7 @@ export function hasPendingEntryWrites(): boolean {
   return tabWriteQueue.size() > 0 || entryDraftStore.failed.size > 0;
 }
 
-/** Clear all module-scoped entry draft maps (for unit tests). */
+/** Clear all module-scoped entry draft state (on sign-out / account change and in unit tests). */
 export function resetEntryDraftStore(): void {
   entryDraftStore.lists.clear();
   entryDraftStore.queued.clear();
