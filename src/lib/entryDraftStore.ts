@@ -6,23 +6,22 @@ export type FailedEntry = { op: FailedOp; message: string };
 
 export type EntryDraftIdentity = {
   userEmail?: string | null;
-  sheetId?: string | null;
 };
 
 export type EntryDraftSession = {
-  /** Monotonic generation incremented on every reset or user/sheet identity change. */
+  /** Monotonic generation incremented on every auth reset or account change. */
   readonly generation: number;
   /** Normalized signed-in email bound to this session, or null when unbound. */
   readonly userEmail: string | null;
-  /** Active spreadsheet ID bound to this session, or null when unbound. */
-  readonly sheetId: string | null;
-  /** Per-(sheetId, tabName) write queue owned exclusively by this session. */
+  /** Per-(sheetId, tabName) write queue owned exclusively by this account session. */
   readonly queue: TabWriteQueue;
-  // The local rows of every employee opened here. This is the source of truth:
-  // queued writes read it when their turn comes, also after a switch to another
-  // employee or route. `slots` in EntryPage state is the copy that is on screen.
+  // The local rows of every employee/sheet opened in this account session,
+  // keyed by tabQueueKey(sheetId, tabName). This is the source of truth:
+  // queued writes read it when their turn comes, also after switching
+  // employees, routes, or sheets within the same signed-in account.
+  // `slots` in EntryPage state is the copy that is on screen.
   readonly lists: Map<string, Slot[]>;
-  // The collections below are all keyed by entryKey (`${list}::${slotId}`).
+  // The collections below are all keyed by entryKey (`${sheetId}::${tabName}::${slotId}`).
   // Entries with a write in the queue that has not started yet. A later edit
   // needs no second write: the first one sends the newest values.
   readonly queued: Set<string>;
@@ -40,7 +39,7 @@ export type EntryDraftSession = {
 
 /**
  * Thrown internally when an async EntryPage operation discovers its captured
- * session generation or user/sheet identity is no longer active.
+ * session generation or account identity is no longer active.
  */
 export class StaleEntrySessionError extends Error {
   constructor() {
@@ -55,23 +54,15 @@ function normalizeEmail(email: string | null | undefined): string | null {
   return trimmed || null;
 }
 
-function normalizeSheetId(sheetId: string | null | undefined): string | null {
-  if (!sheetId) return null;
-  const trimmed = sheetId.trim();
-  return trimmed || null;
-}
-
 let currentGeneration = 1;
 
 function createEntryDraftSession(
   generation: number,
   userEmail: string | null,
-  sheetId: string | null,
 ): EntryDraftSession {
   return {
     generation,
     userEmail,
-    sheetId,
     queue: new TabWriteQueue(),
     lists: new Map<string, Slot[]>(),
     queued: new Set<string>(),
@@ -83,40 +74,37 @@ function createEntryDraftSession(
   };
 }
 
-let activeSession: EntryDraftSession = createEntryDraftSession(currentGeneration, null, null);
+let activeSession: EntryDraftSession = createEntryDraftSession(currentGeneration, null);
 
-/** Returns the currently active session-bound entry draft store and queue. */
+/** Returns the currently active account-bound entry draft store and queue. */
 export function getEntryDraftSession(): EntryDraftSession {
   return activeSession;
 }
 
 /**
- * Ensures the active session matches the provided user/sheet identity.
- * If the identity differs, rotates to a fresh generation and TabWriteQueue,
- * quarantining any unresolved work from the previous session.
+ * Ensures the active session matches the authoritative signed-in account.
+ * Called only by AuthContext; if the account differs, rotates to a fresh
+ * generation and TabWriteQueue, isolating any unresolved work from the prior
+ * account. Same-account sheet switches keep the same session and per-sheet maps.
  */
 export function bindEntryDraftSession(identity: EntryDraftIdentity): EntryDraftSession {
   const nextEmail =
     identity.userEmail !== undefined
       ? normalizeEmail(identity.userEmail)
       : activeSession.userEmail;
-  const nextSheetId =
-    identity.sheetId !== undefined
-      ? normalizeSheetId(identity.sheetId)
-      : activeSession.sheetId;
 
-  if (activeSession.userEmail === nextEmail && activeSession.sheetId === nextSheetId) {
+  if (activeSession.userEmail === nextEmail) {
     return activeSession;
   }
 
   currentGeneration += 1;
-  activeSession = createEntryDraftSession(currentGeneration, nextEmail, nextSheetId);
+  activeSession = createEntryDraftSession(currentGeneration, nextEmail);
   return activeSession;
 }
 
 /**
  * True only while `session` is still the active generation and (when provided)
- * still matches the expected user email and sheet ID.
+ * still matches the expected signed-in user email.
  */
 export function isEntryDraftSessionActive(
   session: EntryDraftSession,
@@ -128,13 +116,10 @@ export function isEntryDraftSessionActive(
   if (expected?.userEmail !== undefined) {
     if (session.userEmail !== normalizeEmail(expected.userEmail)) return false;
   }
-  if (expected?.sheetId !== undefined) {
-    if (session.sheetId !== normalizeSheetId(expected.sheetId)) return false;
-  }
   return true;
 }
 
-/** True when the active session has any queued/in-flight write or failed save/delete. */
+/** True when the active account session has any queued/in-flight write or failed save/delete on any sheet. */
 export function hasPendingEntryWrites(): boolean {
   return activeSession.queue.size() > 0 || activeSession.failed.size > 0;
 }
@@ -142,14 +127,13 @@ export function hasPendingEntryWrites(): boolean {
 /**
  * Rotate to a fresh session generation with an empty draft store and a fresh
  * TabWriteQueue (used on sign-out, session clear, account change, and tests).
- * Any unresolved async work from the previous session is quarantined.
+ * Any unresolved async work from the previous account is isolated from the new session.
  */
 export function resetEntryDraftStore(identity?: EntryDraftIdentity): EntryDraftSession {
   currentGeneration += 1;
   activeSession = createEntryDraftSession(
     currentGeneration,
     normalizeEmail(identity?.userEmail),
-    normalizeSheetId(identity?.sheetId),
   );
   return activeSession;
 }
