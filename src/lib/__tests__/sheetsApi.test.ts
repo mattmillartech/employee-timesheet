@@ -270,13 +270,13 @@ describe('sheetsApi appendRows & deleteRow caching', () => {
     ).rejects.toMatchObject({ name: 'SheetsApiError', status: 409 });
   });
 
-  it('createEmployeeTab runs header updateRow and _Config appendRows concurrently after addSheet and busts sheet cache', async () => {
-    const sheetId = 'sheet-create-parallel-1';
+  it('createEmployeeTab writes the header row strictly before appending to _Config and busts sheet cache', async () => {
+    const sheetId = 'sheet-create-order-1';
     let resolveHeader!: (res: Response) => void;
-    let resolveConfig!: (res: Response) => void;
     let headerStarted = false;
+    let headerResolved = false;
     let configStarted = false;
-    let configStartedBeforeHeaderResolved = false;
+    let configStartedAfterHeaderResolved = false;
 
     fetchMock.mockImplementation((input) => {
       const url = String(input);
@@ -286,15 +286,16 @@ describe('sheetsApi appendRows & deleteRow caching', () => {
       if (url.includes('/values/') && url.includes('A1%3AG1')) {
         headerStarted = true;
         return new Promise<Response>((res) => {
-          resolveHeader = res;
+          resolveHeader = (response) => {
+            headerResolved = true;
+            res(response);
+          };
         });
       }
       if (url.includes('_Config') && url.includes(':append')) {
         configStarted = true;
-        configStartedBeforeHeaderResolved = headerStarted;
-        return new Promise<Response>((res) => {
-          resolveConfig = res;
-        });
+        configStartedAfterHeaderResolved = headerResolved;
+        return Promise.resolve(jsonResponse({ updates: { updatedRange: '_Config!A3:E3' } }));
       }
       if (url.includes('fields=sheets(properties(sheetId,title,index))')) {
         return Promise.resolve(
@@ -312,23 +313,53 @@ describe('sheetsApi appendRows & deleteRow caching', () => {
 
     const createPromise = createEmployeeTab(sheetId, 'charlie', 'Charlie', 'tok', 2);
 
-    // Wait a few microtasks for addSheet to settle and subsequent requests to start
-    for (let i = 0; i < 10 && (!headerStarted || !configStarted); i++) {
+    // Wait for addSheet to settle and the header write to start
+    for (let i = 0; i < 10 && !headerStarted; i++) {
       await Promise.resolve();
     }
 
     expect(headerStarted).toBe(true);
-    expect(configStarted).toBe(true);
-    expect(configStartedBeforeHeaderResolved).toBe(true);
+    // _Config append must NOT start while the header row write is still in-flight
+    expect(configStarted).toBe(false);
 
     resolveHeader(jsonResponse({}));
-    resolveConfig(jsonResponse({ updates: { updatedRange: '_Config!A3:E3' } }));
     await createPromise;
+
+    expect(configStarted).toBe(true);
+    expect(configStartedAfterHeaderResolved).toBe(true);
 
     // bustCacheForSheet should have invalidated sheetIdCache
     await deleteRow(sheetId, 'alice', 2, 'tok');
     expect(
       fetchMock.mock.calls.filter((c) => String(c[0]).includes('fields=sheets')).length,
     ).toBe(2);
+  });
+
+  it('createEmployeeTab does not register the employee in _Config if writing the header row fails', async () => {
+    const sheetId = 'sheet-create-header-fail-1';
+
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes(':batchUpdate')) {
+        return jsonResponse({});
+      }
+      if (url.includes('/values/') && url.includes('A1%3AG1')) {
+        return jsonResponse({ error: { message: 'Header write failed' } }, 400);
+      }
+      if (url.includes('_Config') && url.includes(':append')) {
+        return jsonResponse({ updates: { updatedRange: '_Config!A3:E3' } });
+      }
+      return jsonResponse({});
+    });
+
+    await expect(
+      createEmployeeTab(sheetId, 'charlie', 'Charlie', 'tok', 2),
+    ).rejects.toMatchObject({ name: 'SheetsApiError', status: 400 });
+
+    const configAppendCalls = fetchMock.mock.calls.filter((c) => {
+      const url = String(c[0]);
+      return url.includes('_Config') && url.includes(':append');
+    });
+    expect(configAppendCalls).toHaveLength(0);
   });
 });

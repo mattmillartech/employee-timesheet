@@ -423,24 +423,24 @@ export async function createEmployeeTab(
     }),
   });
 
-  // 2. Write the header row on the new tab and append the employee to `_Config` in parallel
-  await Promise.all([
-    updateRow(
-      sheetId,
-      tabName,
-      1,
-      [...EMPLOYEE_COLUMNS],
-      token,
-      `A1:G1`,
-    ),
-    appendRows(
-      sheetId,
-      CONFIG_TAB_NAME,
-      [[tabName, displayName, 'TRUE', '', String(nextSortOrder)]],
-      token,
-      CONFIG_RANGE,
-    ),
-  ]);
+  // 2. Write the header row on the new tab strictly before exposing it in `_Config`
+  await updateRow(
+    sheetId,
+    tabName,
+    1,
+    [...EMPLOYEE_COLUMNS],
+    token,
+    `A1:G1`,
+  );
+
+  // 3. Append the employee to `_Config`
+  await appendRows(
+    sheetId,
+    CONFIG_TAB_NAME,
+    [[tabName, displayName, 'TRUE', '', String(nextSortOrder)]],
+    token,
+    CONFIG_RANGE,
+  );
   bustCacheForSheet(sheetId);
 }
 
