@@ -11,6 +11,7 @@ import { DayPanel } from '@/components/entry/DayPanel';
 import {
   appendRows,
   deleteRow,
+  isAccountSwitchedError,
   readEmployeeRow,
   readEmployeeSlots,
   SheetsApiError,
@@ -72,9 +73,24 @@ function newSlot(date: string, slotType: SlotType): Slot {
 }
 
 export function EntryPage(): JSX.Element {
-  const { sheetId, activeEmployees, settings, status } = useSheet();
+  const {
+    sheetId,
+    activeEmployees,
+    settings,
+    status,
+    accountGeneration = 0,
+    getAccountGeneration,
+  } = useSheet();
   const run = useSheetRunner();
   const [searchParams] = useSearchParams();
+
+  const accountGenerationRef = useRef(accountGeneration);
+  accountGenerationRef.current = accountGeneration;
+  const prevAccountGenerationRef = useRef(accountGeneration);
+  const readAccountGeneration = useCallback(
+    (): number => (getAccountGeneration ? getAccountGeneration() : accountGenerationRef.current),
+    [getAccountGeneration],
+  );
 
   const [selectedTab, setSelectedTab] = useState<string>('');
   const [slots, setSlots] = useState<Slot[]>([]);
@@ -215,21 +231,26 @@ export function EntryPage(): JSX.Element {
 
   const reload = useCallback(async (): Promise<void> => {
     if (!selectedTab || !sheetId) return;
+    if (!activeEmployees.some((e) => e.tabName === selectedTab)) return;
     const forTab = selectedTab;
     const list = tabQueueKey(sheetId, forTab);
+    const forGeneration = accountGenerationRef.current;
+    const queueKey = `${forGeneration}::${list}`;
     const forEpoch = tabEpochRef.current;
     const isCurrent = (): boolean =>
-      list === listOnScreenRef.current && tabEpochRef.current === forEpoch;
+      readAccountGeneration() === forGeneration &&
+      list === listOnScreenRef.current &&
+      tabEpochRef.current === forEpoch;
     setLoading(true);
     setLoadError(null);
     try {
       // In the queue, so the read comes after writes that are still waiting.
-      await tabWriteQueue.enqueue(list, async () => {
+      await tabWriteQueue.enqueue(queueKey, async () => {
         if (!isCurrent()) return;
         const fresh = await run((t) =>
           readEmployeeSlots(sheetId, forTab, t, { bypassCache: true }),
         );
-        // The user may have switched employees mid-fetch — drop stale results.
+        // The user may have switched employees or accounts mid-fetch — drop stale results.
         if (!isCurrent()) return;
         if (loadedTabRef.current !== forTab) {
           // Back at this employee: empty rows from the last visit are not worth keeping.
@@ -246,11 +267,35 @@ export function EntryPage(): JSX.Element {
         }
       });
     } catch (err) {
+      if (isAccountSwitchedError(err)) return;
       if (isCurrent()) setLoadError(err instanceof Error ? err.message : String(err));
     } finally {
       if (isCurrent()) setLoading(false);
     }
-  }, [run, sheetId, selectedTab, takeFresh, updateSlots, markPending]);
+  }, [activeEmployees, run, sheetId, selectedTab, readAccountGeneration, takeFresh, updateSlots, markPending]);
+
+  // Reset all cross-account refs and state if the account changes while mounted
+  // (e.g., if EntryPage is rendered outside an account-keyed AppShell).
+  useEffect(() => {
+    if (prevAccountGenerationRef.current === accountGeneration) return;
+    prevAccountGenerationRef.current = accountGeneration;
+    tabEpochRef.current += 1;
+    listsRef.current.clear();
+    queuedRef.current.clear();
+    baseRef.current.clear();
+    triedRef.current.clear();
+    sentRef.current.clear();
+    failedRef.current.clear();
+    deletedRef.current.clear();
+    loadedTabRef.current = '';
+    smartDefaultAppliedRef.current = '';
+    routeEmployeeAppliedRef.current = '';
+    setSelectedTab('');
+    setSlots([]);
+    setPending({});
+    setLoadError(null);
+    setLoading(false);
+  }, [accountGeneration]);
 
   // When the employee changes, wipe any slot state left over from the previous
   // employee, bump the tab epoch (so a read for the previous employee is
@@ -536,8 +581,11 @@ export function EntryPage(): JSX.Element {
       const forTab = selectedTabRef.current;
       if (!forTab || !sheetId) return;
       const list = tabQueueKey(sheetId, forTab);
+      const forGeneration = accountGenerationRef.current;
+      const queueKey = `${forGeneration}::${list}`;
       const key = entryKey(list, slotId);
-      const onScreen = (): boolean => listOnScreenRef.current === list;
+      const isSameAccount = (): boolean => readAccountGeneration() === forGeneration;
+      const onScreen = (): boolean => isSameAccount() && listOnScreenRef.current === list;
       // New rows (no rowIndex yet) wait for a complete start + end pair before
       // appending. Existing rows always write through, even if one field is
       // still malformed — otherwise a row that landed in the sheet with a
@@ -552,7 +600,8 @@ export function EntryPage(): JSX.Element {
       if (queuedRef.current.has(key)) return;
       queuedRef.current.add(key);
 
-      await tabWriteQueue.enqueue(list, async () => {
+      await tabWriteQueue.enqueue(queueKey, async () => {
+        if (!isSameAccount()) return;
         queuedRef.current.delete(key);
         const slot = findSlot(list, slotId);
         if (deletedRef.current.has(key) || (slot && !canWrite(slot))) {
@@ -561,11 +610,13 @@ export function EntryPage(): JSX.Element {
         }
         try {
           await writeSlot(forTab, list, slotId);
+          if (!isSameAccount()) return;
           // An edit made meanwhile has its own write in the queue by now.
           if (queuedRef.current.has(key)) return;
           failedRef.current.delete(key);
           if (onScreen()) clearPending(slotId);
         } catch (err) {
+          if (isAccountSwitchedError(err) || !isSameAccount()) return;
           const msg = err instanceof Error ? err.message : String(err);
           if (findSlot(list, slotId)) {
             failedRef.current.set(key, msg);
@@ -578,7 +629,7 @@ export function EntryPage(): JSX.Element {
         }
       });
     },
-    [sheetId, findSlot, writeSlot, markPending, clearPending],
+    [sheetId, readAccountGeneration, findSlot, writeSlot, markPending, clearPending],
   );
 
   const handleSlotChange = useCallback(
@@ -596,10 +647,14 @@ export function EntryPage(): JSX.Element {
       const forTab = selectedTabRef.current;
       if (!forTab || !sheetId) return;
       const list = tabQueueKey(sheetId, forTab);
+      const forGeneration = accountGenerationRef.current;
+      const queueKey = `${forGeneration}::${list}`;
       const key = entryKey(list, slotId);
-      const onScreen = (): boolean => listOnScreenRef.current === list;
+      const isSameAccount = (): boolean => readAccountGeneration() === forGeneration;
+      const onScreen = (): boolean => isSameAccount() && listOnScreenRef.current === list;
       markPending(slotId, { saving: true, error: null });
-      await tabWriteQueue.enqueue(list, async () => {
+      await tabWriteQueue.enqueue(queueKey, async () => {
+        if (!isSameAccount()) return;
         try {
           // The entry leaves the screen only after the sheet confirmed: a user who
           // deletes and then navigates would otherwise see it come back.
@@ -607,7 +662,9 @@ export function EntryPage(): JSX.Element {
           const inSheet = slot && (slot.rowIndex !== undefined || sentRef.current.has(key));
           // Undefined: it is gone from the sheet already, so there is nothing to delete.
           const row = inSheet ? (await lookUp(forTab, list, slotId))?.rowIndex : undefined;
+          if (!isSameAccount()) return;
           if (row !== undefined) await run((t) => deleteRow(sheetId, forTab, row, t));
+          if (!isSameAccount()) return;
           // Rows below move up by one in the sheet, so they do here too.
           updateSlots(list, (prev) =>
             prev
@@ -622,13 +679,14 @@ export function EntryPage(): JSX.Element {
           for (const ref of [baseRef, triedRef, sentRef, failedRef]) ref.current.delete(key);
           if (onScreen()) clearPending(slotId);
         } catch (err) {
+          if (isAccountSwitchedError(err) || !isSameAccount()) return;
           const msg = err instanceof Error ? err.message : String(err);
           if (onScreen()) markPending(slotId, { saving: false, error: msg });
           toast.error(`Delete failed: ${msg}`);
         }
       });
     },
-    [run, sheetId, updateSlots, findSlot, lookUp, markPending, clearPending],
+    [run, sheetId, readAccountGeneration, updateSlots, findSlot, lookUp, markPending, clearPending],
   );
 
   const handleAddSlot = useCallback(
