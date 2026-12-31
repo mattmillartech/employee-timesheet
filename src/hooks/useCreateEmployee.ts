@@ -1,7 +1,7 @@
 import { useCallback } from 'react';
 import { toast } from 'sonner';
 import { useSheet } from '@/contexts/SheetContext';
-import { useSheetRunner } from '@/hooks/useSheetData';
+import { isAccountSwitchedError, useSheetRunner } from '@/hooks/useSheetData';
 import { createEmployeeTab, initOrRebuildDashboardTab } from '@/lib/sheetsApi';
 
 export type CreateEmployeeInput = {
@@ -45,6 +45,7 @@ export function useCreateEmployee(): (input: CreateEmployeeInput) => Promise<voi
           ),
         );
       } catch (err) {
+        if (isAccountSwitchedError(err)) return;
         toast.warning(
           `Dashboard sync failed (employees saved): ${err instanceof Error ? err.message : String(err)}`,
         );

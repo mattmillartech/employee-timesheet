@@ -32,12 +32,18 @@ vi.mock('@/contexts/AuthContext', () => ({
   useAuth: () => ({
     status: 'signed-in',
     email: 'alex@company.com',
+    accountGeneration: 1,
+    getAccountGeneration: () => 1,
   }),
 }));
 
-vi.mock('@/hooks/useSheetData', () => ({
-  useSheetRunner: () => <T,>(fn: (token: string) => Promise<T>): Promise<T> => fn('test-token'),
-}));
+vi.mock('@/hooks/useSheetData', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/hooks/useSheetData')>();
+  return {
+    ...actual,
+    useSheetRunner: () => <T,>(fn: (token: string) => Promise<T>): Promise<T> => fn('test-token'),
+  };
+});
 
 import { SheetProvider, useSheet } from '../SheetContext';
 

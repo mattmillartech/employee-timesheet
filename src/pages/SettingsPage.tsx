@@ -3,7 +3,7 @@ import { toast } from 'sonner';
 import { FileSpreadsheet, ExternalLink, Plus } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
 import { useSheet } from '@/contexts/SheetContext';
-import { useSheetRunner } from '@/hooks/useSheetData';
+import { isAccountSwitchedError, useSheetRunner } from '@/hooks/useSheetData';
 import { useCreateEmployee } from '@/hooks/useCreateEmployee';
 import { AddEmployeeModal } from '@/components/ui/AddEmployeeModal';
 import { EditEmployeeModal } from '@/components/ui/EditEmployeeModal';
@@ -66,6 +66,7 @@ export function SettingsPage(): JSX.Element {
     try {
       await run((t) => initOrRebuildDashboardTab(sheetId, activeList, t));
     } catch (err) {
+      if (isAccountSwitchedError(err)) return;
       toast.warning(
         `Dashboard sync failed (employees saved): ${err instanceof Error ? err.message : String(err)}`,
       );
@@ -80,6 +81,7 @@ export function SettingsPage(): JSX.Element {
       setSheetIdDraft(nextId);
       toast.success('Connected to Google Sheet.');
     } catch (err) {
+      if (isAccountSwitchedError(err)) return;
       setSheetSwitchError(err instanceof Error ? err.message : String(err));
     } finally {
       setValidatingSheet(false);
@@ -150,6 +152,7 @@ export function SettingsPage(): JSX.Element {
       await run((t) => initOrRebuildDashboardTab(sheetId, employees.filter((e) => e.active), t));
       toast.success('Dashboard tab initialized in the Google Sheet.');
     } catch (err) {
+      if (isAccountSwitchedError(err)) return;
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setDashboardBusy(false);
@@ -168,6 +171,7 @@ export function SettingsPage(): JSX.Element {
       setSheetIdDraft(newId);
       toast.success('New sheet created and now active.');
     } catch (err) {
+      if (isAccountSwitchedError(err)) return;
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setCreatingSheet(false);
