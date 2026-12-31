@@ -148,6 +148,12 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
   const tokenClientRef = useRef<{ client: GisTokenClient; clientId: number } | null>(null);
   const clientIdRef = useRef(0);
   const requestIdRef = useRef(0);
+  // Monotonic identity for interactive sign-in attempts (covering both the GIS
+  // consent request and the post-GIS fetchUserInfo verification). Incremented
+  // on every new signIn, cancelSignIn, signOut, or unmount so late awaits from
+  // superseded attempts can never publish, revoke, clear, or fail newer state.
+  const signInAttemptIdRef = useRef(0);
+  const activeSignInAttemptRef = useRef<number | null>(null);
   // Tracks the single active GIS token request (its monotonic id, owning
   // clientId, prompt type, settlement callbacks, and optional silent-refresh
   // timeout). Concurrent requests of the same prompt coalesce onto the active
@@ -238,6 +244,9 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
 
   const requestToken = useCallback(
     (prompt: TokenPrompt): Promise<TokenResult> => {
+      if (prompt === '' && activeSignInAttemptRef.current !== null) {
+        return Promise.reject(new Error('Interactive sign-in is in progress.'));
+      }
       const existing = inFlightRef.current;
       if (existing) {
         // Prompt isolation: never coalesce an interactive consent flow onto a
@@ -311,9 +320,12 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
   );
 
   const completeSignIn = useCallback(
-    async (token: string, expiresAt: number): Promise<void> => {
+    async (token: string, expiresAt: number, attemptId: number): Promise<void> => {
+      if (signInAttemptIdRef.current !== attemptId) return;
       // Verify email allowlist via userinfo.
       const userinfo = await fetchUserInfo(token);
+      if (signInAttemptIdRef.current !== attemptId) return;
+      activeSignInAttemptRef.current = null;
       const email = (userinfo.email ?? '').toLowerCase();
       // Empty allowlist = any Google account that passed GCP OAuth can sign
       // in; non-empty = strict allowlist match required.
@@ -357,6 +369,8 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
   );
 
   const signIn = useCallback((): void => {
+    const attemptId = ++signInAttemptIdRef.current;
+    activeSignInAttemptRef.current = attemptId;
     const activeEmail = emailRef.current;
     setState((prev) => ({
       status: 'signing-in',
@@ -368,8 +382,11 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
     void (async () => {
       try {
         const { token, expiresAt } = await requestToken('consent');
-        await completeSignIn(token, expiresAt);
+        if (signInAttemptIdRef.current !== attemptId) return;
+        await completeSignIn(token, expiresAt, attemptId);
       } catch (err) {
+        if (signInAttemptIdRef.current !== attemptId) return;
+        activeSignInAttemptRef.current = null;
         setState((prev) => {
           // If cancelSignIn or signOut already left signing-in, keep that state.
           if (prev.status !== 'signing-in') return prev;
@@ -396,6 +413,8 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
   }, [requestToken, completeSignIn]);
 
   const cancelSignIn = useCallback((): void => {
+    signInAttemptIdRef.current += 1;
+    activeSignInAttemptRef.current = null;
     const active = inFlightRef.current;
     if (active && active.prompt === 'consent') {
       abandonActiveRequest(active, new Error('Sign-in was cancelled.'));
@@ -422,6 +441,8 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
   }, [abandonActiveRequest]);
 
   const signOut = useCallback((): void => {
+    signInAttemptIdRef.current += 1;
+    activeSignInAttemptRef.current = null;
     accountGenerationRef.current += 1;
     if (inFlightRef.current) {
       abandonActiveRequest(inFlightRef.current, new Error('Signed out.'));
@@ -450,18 +471,31 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
       const stillValid =
         token !== null && expiresAt !== null && expiresAt - TOKEN_EXPIRY_BUFFER_MS > Date.now();
       if (!forceRefresh && stillValid) return token;
+      const startGeneration = accountGenerationRef.current;
+      const startSignInAttempt = signInAttemptIdRef.current;
       try {
         const { token: fresh } = await requestToken('');
+        if (
+          accountGenerationRef.current !== startGeneration ||
+          signInAttemptIdRef.current !== startSignInAttempt
+        ) {
+          throw new Error('Sign-in state changed during silent token refresh.');
+        }
         persistCurrent();
         setState((prev) => ({ ...prev, expiresAt: tokenExpiresAtRef.current }));
         return fresh;
       } catch (err) {
         // Silent refresh failed (stale browser Google session, blocked popup,
-        // or timeout). If an interactive sign-in already superseded this
-        // refresh, leave the sign-in state undisturbed. Otherwise clear the
-        // expired token and request in-place re-authentication while keeping
-        // the active email and mounted routes intact so unsaved edits survive.
-        const isSupersededBySignIn = inFlightRef.current?.prompt === 'consent';
+        // or timeout). If an interactive sign-in or sign-out already superseded
+        // this refresh, leave the newer session/sign-in state undisturbed.
+        // Otherwise clear the expired token and request in-place
+        // re-authentication while keeping the active email and mounted routes
+        // intact so unsaved edits survive.
+        const isSupersededBySignIn =
+          inFlightRef.current?.prompt === 'consent' ||
+          activeSignInAttemptRef.current !== null ||
+          signInAttemptIdRef.current !== startSignInAttempt ||
+          accountGenerationRef.current !== startGeneration;
         if (!isSupersededBySignIn) {
           tokenRef.current = null;
           tokenExpiresAtRef.current = null;
@@ -536,10 +570,18 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
     // up on the next API call via getToken's existing refresh path.
     const stillValid = stored.expiresAt - TOKEN_EXPIRY_BUFFER_MS > Date.now();
     if (!stillValid) {
+      const startGeneration = accountGenerationRef.current;
+      const startSignInAttempt = signInAttemptIdRef.current;
       void (async () => {
         try {
           await requestToken('');
-          if (cancelled) return;
+          if (
+            cancelled ||
+            accountGenerationRef.current !== startGeneration ||
+            signInAttemptIdRef.current !== startSignInAttempt
+          ) {
+            return;
+          }
           persistCurrent();
           setState((prev) => ({ ...prev, expiresAt: tokenExpiresAtRef.current }));
         } catch {
@@ -576,9 +618,17 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
 
     const refresh = async (): Promise<void> => {
       if (cancelled) return;
+      const startGeneration = accountGenerationRef.current;
+      const startSignInAttempt = signInAttemptIdRef.current;
       try {
         await requestToken('');
-        if (cancelled) return;
+        if (
+          cancelled ||
+          accountGenerationRef.current !== startGeneration ||
+          signInAttemptIdRef.current !== startSignInAttempt
+        ) {
+          return;
+        }
         persistCurrent();
         setState((prev) => ({ ...prev, expiresAt: tokenExpiresAtRef.current }));
       } catch {
@@ -622,6 +672,8 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
 
   useEffect(() => {
     return () => {
+      signInAttemptIdRef.current += 1;
+      activeSignInAttemptRef.current = null;
       if (inFlightRef.current?.timeoutId != null) {
         window.clearTimeout(inFlightRef.current.timeoutId);
       }
