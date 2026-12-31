@@ -783,39 +783,52 @@ describe('EntryPage slot sync and performance', () => {
       expect(screen.getAllByText('8.00h').length).toBeGreaterThan(0);
     });
 
-    const addSpy = vi.spyOn(window, 'addEventListener');
-    const removeSpy = vi.spyOn(window, 'removeEventListener');
-
-    // Trigger an update on the existing slot -> changes pending state twice (saving: true -> cleared)
-    const endInput = screen.getByLabelText('Work end time');
-    fireEvent.focus(endInput);
-    fireEvent.change(endInput, { target: { value: '16:00' } });
-    fireEvent.blur(endInput);
-
-    await waitFor(() => {
-      expect(screen.getByText('Saving…')).toBeTruthy();
-    });
-
+    // Flush passive effects from the initial load before attaching window listener spies.
     await act(async () => {
-      updateDef.resolve(undefined);
       await Promise.resolve();
     });
 
-    await waitFor(() => {
-      expect(screen.queryByText('Saving…')).toBeNull();
-    });
+    const addSpy = vi.spyOn(window, 'addEventListener');
+    const removeSpy = vi.spyOn(window, 'removeEventListener');
+    try {
+      // Trigger an update on the existing slot -> changes pending state twice (saving: true -> cleared)
+      const endInput = screen.getByLabelText('Work end time');
+      fireEvent.focus(endInput);
+      fireEvent.change(endInput, { target: { value: '16:00' } });
+      fireEvent.blur(endInput);
 
-    // Clearing pending state (a routine pending-only render) must NOT re-bind keydown.
-    // Note: the initial slot change mutates `slots` -> `slotsByDate` -> `queueFocusOnDay`,
-    // which legitimately updates keydown once; resolving `updateDef` only mutates `pending`
-    // and must register 0 additional keydown listeners.
-    const keydownAdds = addSpy.mock.calls.filter((c) => c[0] === 'keydown');
-    const keydownRemoves = removeSpy.mock.calls.filter((c) => c[0] === 'keydown');
-    expect(keydownAdds.length).toBeLessThanOrEqual(1);
-    expect(keydownRemoves.length).toBeLessThanOrEqual(1);
+      await waitFor(() => {
+        expect(screen.getByText('Saving…')).toBeTruthy();
+      });
 
-    addSpy.mockRestore();
-    removeSpy.mockRestore();
+      const keydownAddsBeforeResolve = addSpy.mock.calls.filter((c) => c[0] === 'keydown').length;
+      const keydownRemovesBeforeResolve = removeSpy.mock.calls.filter(
+        (c) => c[0] === 'keydown',
+      ).length;
+
+      await act(async () => {
+        updateDef.resolve(undefined);
+        await Promise.resolve();
+      });
+
+      await waitFor(() => {
+        expect(screen.queryByText('Saving…')).toBeNull();
+      });
+
+      // Clearing pending state (a routine pending-only render) must NOT re-bind keydown.
+      // Note: the initial slot change mutates `slots` -> `slotsByDate` -> `queueFocusOnDay`,
+      // which legitimately updates keydown once; resolving `updateDef` only mutates `pending`
+      // and must register 0 additional keydown listeners.
+      const keydownAdds = addSpy.mock.calls.filter((c) => c[0] === 'keydown');
+      const keydownRemoves = removeSpy.mock.calls.filter((c) => c[0] === 'keydown');
+      expect(keydownAdds.length).toBe(keydownAddsBeforeResolve);
+      expect(keydownRemoves.length).toBe(keydownRemovesBeforeResolve);
+      expect(keydownAdds.length).toBeLessThanOrEqual(1);
+      expect(keydownRemoves.length).toBeLessThanOrEqual(1);
+    } finally {
+      addSpy.mockRestore();
+      removeSpy.mockRestore();
+    }
   });
 
   it('shows mode-aware keyboard shortcuts legend in 24h vs 12h display mode', async () => {
