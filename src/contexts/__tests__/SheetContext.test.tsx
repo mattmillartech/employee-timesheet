@@ -15,13 +15,19 @@ vi.mock('@/contexts/AuthContext', () => ({
   useAuth: () => ({
     status: 'signed-in' as const,
     email: 'user@example.com',
+    accountGeneration: 1,
+    getAccountGeneration: () => 1,
     getToken: vi.fn().mockResolvedValue('test-token'),
   }),
 }));
 
-vi.mock('@/hooks/useSheetData', () => ({
-  useSheetRunner: () => mockRun,
-}));
+vi.mock('@/hooks/useSheetData', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/hooks/useSheetData')>();
+  return {
+    ...actual,
+    useSheetRunner: () => mockRun,
+  };
+});
 
 vi.mock('@/lib/driveApi', () => ({
   readAppPrefs: (...args: unknown[]) => mockReadAppPrefs(...args),

@@ -10,7 +10,7 @@ import {
   type ReactNode,
 } from 'react';
 import { useAuth } from './AuthContext';
-import { useSheetRunner } from '@/hooks/useSheetData';
+import { isAccountSwitchedError, useSheetRunner } from '@/hooks/useSheetData';
 import {
   DEFAULT_DISPLAY_MODE,
   DEFAULT_NEW_SHEET_TITLE,
@@ -21,9 +21,11 @@ import {
   SETTING_KEYS,
 } from '@/lib/constants';
 import {
+  clearReadCache,
   createTimesheetSpreadsheet,
   ensureSettingsTab,
   getEmployees,
+  invalidateSheetIdCache,
   writeAppSetting,
 } from '@/lib/sheetsApi';
 import { listAppTimesheets, readAppPrefs, writeAppPrefs } from '@/lib/driveApi';
@@ -48,6 +50,10 @@ export type SheetContextValue = {
   setDisplayMode: (mode: DisplayMode) => Promise<void>;
   /** Create a brand-new sheet for the signed-in user (replaces the current one for this user). */
   createNewSheetForUser: () => Promise<string>;
+  /** Monotonic generation of the active signed-in account. */
+  accountGeneration: number;
+  /** Synchronously reads the current account generation for async fencing. */
+  getAccountGeneration: () => number;
 };
 
 const SheetContext = createContext<SheetContextValue | null>(null);
@@ -90,7 +96,7 @@ function persistSheetIdForUser(email: string, sheetId: string): void {
 }
 
 export function SheetProvider({ children }: { children: ReactNode }): JSX.Element {
-  const { status: authStatus, email } = useAuth();
+  const { status: authStatus, email, accountGeneration, getAccountGeneration } = useAuth();
   const run = useSheetRunner();
 
   const [sheetId, setSheetIdState] = useState<string>(() => resolveLocalFallback(null));
@@ -110,18 +116,31 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
   // Tracks the sheetId whose data is currently loaded, so the sheetId-change
   // effect below never redundantly reloads what the bootstrap just loaded.
   const loadedRef = useRef<string | null>(null);
-  // Deduplicates concurrent loadAllFor calls for the same sheetId (e.g. when
-  // Drive prefs and the sheetId effect race on a returning-user reload).
-  const inFlightLoadRef = useRef<{ sheetId: string; promise: Promise<void> } | null>(null);
-  // Tracks the most recently requested sheetId so a slower load for an older
-  // sheet cannot overwrite state for a newer authoritative sheet.
-  const latestRequestedSheetIdRef = useRef<string | null>(null);
+  // Tracks which account owns the currently loaded sheet data so same-email
+  // in-place re-authentication skips redundant Drive/Sheets reads while an
+  // account switch resets state cleanly.
+  const loadedEmailRef = useRef<string | null>(null);
+  const emailRef = useRef<string | null>(null);
+  emailRef.current = email ? email.toLowerCase() : null;
+  // Tracks which accountGeneration has completed sheet discovery so the
+  // sheetId-change effect never fires with a previous account's stale sheetId.
+  const resolvedGenerationRef = useRef<number | null>(null);
+  // Deduplicates concurrent loadAllFor calls for the same (sheetId, generation).
+  const inFlightLoadRef = useRef<{
+    sheetId: string;
+    generation: number;
+    promise: Promise<void>;
+  } | null>(null);
+  // Tracks the most recently requested (sheetId, generation) so a slower load
+  // for an older sheet or account cannot overwrite state for a newer one.
+  const latestRequestedRef = useRef<{ sheetId: string; generation: number } | null>(null);
   // Active AbortControllers for sheet data loads and account bootstrap reads.
   const loadControllerRef = useRef<AbortController | null>(null);
   const bootstrapControllerRef = useRef<AbortController | null>(null);
 
   const setSheetId = useCallback(
     (id: string) => {
+      const forGeneration = accountGeneration;
       setSheetIdState(id);
       if (email) {
         persistSheetIdForUser(email, id);
@@ -134,36 +153,49 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
       // on this machine will re-sync from Drive.
       void run((t) => writeAppPrefs(t, { sheetId: id }, prefsFileIdRef.current ?? undefined))
         .then((fileId) => {
-          prefsFileIdRef.current = fileId;
+          if (getAccountGeneration() === forGeneration) {
+            prefsFileIdRef.current = fileId;
+          }
         })
         .catch((err) => {
+          if (isAccountSwitchedError(err)) return;
           console.warn('[sheet-context] writeAppPrefs failed; sheet choice will not sync across devices yet', err);
         });
     },
-    [email, run],
+    [accountGeneration, email, getAccountGeneration, run],
   );
 
   const refreshEmployees = useCallback(async (): Promise<void> => {
     if (!sheetId) return;
+    const forGeneration = accountGeneration;
     const list = await run((t) => getEmployees(sheetId, t, { bypassCache: true }));
+    if (getAccountGeneration() !== forGeneration) return;
     setEmployees(list);
-  }, [run, sheetId]);
+  }, [accountGeneration, getAccountGeneration, run, sheetId]);
 
   const loadAllFor = useCallback(async (id: string): Promise<void> => {
+    const forGeneration = accountGeneration;
     if (!id) {
       loadControllerRef.current?.abort();
       loadControllerRef.current = null;
-      latestRequestedSheetIdRef.current = null;
+      latestRequestedRef.current = null;
       loadedRef.current = null;
       setRetryStatus(null);
       setStatus('error');
       setError('No sheet ID configured.');
       return;
     }
-    if (loadedRef.current === id) {
+    if (
+      loadedRef.current === id &&
+      loadedEmailRef.current === emailRef.current &&
+      resolvedGenerationRef.current === forGeneration
+    ) {
       return;
     }
-    if (inFlightLoadRef.current?.sheetId === id) {
+    if (
+      inFlightLoadRef.current?.sheetId === id &&
+      inFlightLoadRef.current?.generation === forGeneration
+    ) {
       return inFlightLoadRef.current.promise;
     }
 
@@ -171,14 +203,20 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
     const controller = new AbortController();
     loadControllerRef.current = controller;
 
-    latestRequestedSheetIdRef.current = id;
+    latestRequestedRef.current = { sheetId: id, generation: forGeneration };
     loadedRef.current = null;
     setStatus('loading');
     setError(null);
     setRetryStatus(null);
 
+    const isCurrent = (): boolean =>
+      !controller.signal.aborted &&
+      getAccountGeneration() === forGeneration &&
+      latestRequestedRef.current?.sheetId === id &&
+      latestRequestedRef.current?.generation === forGeneration;
+
     const handleRetry = (info: RetryInfo): void => {
-      if (latestRequestedSheetIdRef.current === id && !controller.signal.aborted) {
+      if (isCurrent()) {
         setRetryStatus(info);
       }
     };
@@ -188,19 +226,20 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
         const appSettings = await run((t) =>
           ensureSettingsTab(id, t, { signal: controller.signal, onRetry: handleRetry }),
         );
-        if (latestRequestedSheetIdRef.current !== id || controller.signal.aborted) return;
+        if (!isCurrent()) return;
         setRetryStatus(null);
         const list = await run((t) =>
           getEmployees(id, t, { signal: controller.signal, onRetry: handleRetry }),
         );
-        if (latestRequestedSheetIdRef.current !== id || controller.signal.aborted) return;
+        if (!isCurrent()) return;
         setSettings(appSettings);
         setEmployees(list);
         loadedRef.current = id;
+        loadedEmailRef.current = emailRef.current;
         setRetryStatus(null);
         setStatus('ready');
       } catch (err) {
-        if (latestRequestedSheetIdRef.current !== id || controller.signal.aborted) return;
+        if (isAccountSwitchedError(err) || !isCurrent()) return;
         setRetryStatus(null);
         setStatus('error');
         setError(err instanceof Error ? err.message : String(err));
@@ -214,9 +253,9 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
       }
     });
 
-    inFlightLoadRef.current = { sheetId: id, promise: loadPromise };
+    inFlightLoadRef.current = { sheetId: id, generation: forGeneration, promise: loadPromise };
     return loadPromise;
-  }, [run]);
+  }, [accountGeneration, getAccountGeneration, run]);
 
   const loadAll = useCallback((): Promise<void> => loadAllFor(sheetId), [loadAllFor, sheetId]);
 
@@ -276,29 +315,87 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
   // After 2/3/4 we always write the chosen id to Drive prefs so the next
   // sign-in (here or on any other device) hits step 1 directly.
   useEffect(() => {
+    const normalizedEmail = email ? email.toLowerCase() : null;
+    const forGeneration = accountGeneration;
+    const isInPlaceReauth =
+      authStatus === 'reauth-required' ||
+      (authStatus === 'signing-in' && normalizedEmail !== null);
+
+    if (isInPlaceReauth) {
+      return;
+    }
+
     if (authStatus !== 'signed-in') {
       bootstrapControllerRef.current?.abort();
       bootstrapControllerRef.current = null;
       loadControllerRef.current?.abort();
       loadControllerRef.current = null;
+      clearReadCache();
+      invalidateSheetIdCache();
       setStatus('idle');
+      setError(null);
       setRetryStatus(null);
       setEmployees([]);
+      setSettings({
+        timezone: DEFAULT_TIMEZONE,
+        displayMode: DEFAULT_DISPLAY_MODE,
+      });
+      setSheetIdState(resolveLocalFallback(null));
       prefsFileIdRef.current = null;
       loadedRef.current = null;
+      loadedEmailRef.current = null;
+      resolvedGenerationRef.current = null;
       inFlightLoadRef.current = null;
-      latestRequestedSheetIdRef.current = null;
+      latestRequestedRef.current = null;
       return;
+    }
+
+    // Recovering from in-place re-authentication for the same account: keep
+    // already-loaded sheet data without issuing extra Drive or Sheets calls.
+    if (
+      loadedRef.current !== null &&
+      loadedEmailRef.current === normalizedEmail &&
+      resolvedGenerationRef.current === forGeneration
+    ) {
+      return;
+    }
+
+    // Switching accounts during in-place re-authentication: clear the prior
+    // account's sheet data and caches before discovering the new sheet.
+    const isAccountSwitch =
+      (loadedEmailRef.current !== null && loadedEmailRef.current !== normalizedEmail) ||
+      (resolvedGenerationRef.current !== null && resolvedGenerationRef.current !== forGeneration);
+    if (isAccountSwitch) {
+      bootstrapControllerRef.current?.abort();
+      bootstrapControllerRef.current = null;
+      loadControllerRef.current?.abort();
+      loadControllerRef.current = null;
+      clearReadCache();
+      invalidateSheetIdCache();
+      setRetryStatus(null);
+      setEmployees([]);
+      setSettings({
+        timezone: DEFAULT_TIMEZONE,
+        displayMode: DEFAULT_DISPLAY_MODE,
+      });
+      setSheetIdState('');
+      prefsFileIdRef.current = null;
+      loadedRef.current = null;
+      loadedEmailRef.current = null;
+      resolvedGenerationRef.current = null;
+      inFlightLoadRef.current = null;
+      latestRequestedRef.current = null;
     }
     let cancelled = false;
     const bootstrapController = new AbortController();
     bootstrapControllerRef.current = bootstrapController;
+    const isStillActive = (): boolean =>
+      !cancelled && !bootstrapController.signal.aborted && getAccountGeneration() === forGeneration;
     const handleBootstrapRetry = (info: RetryInfo): void => {
-      if (!cancelled && !bootstrapController.signal.aborted) {
+      if (isStillActive()) {
         setRetryStatus(info);
       }
     };
-
     void (async () => {
       if (loadedRef.current === null) {
         setStatus('loading');
@@ -323,23 +420,22 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
             }),
           );
         } catch (err) {
-          if (cancelled || bootstrapController.signal.aborted) return;
+          if (isAccountSwitchedError(err) || !isStillActive()) return;
           prefsError = err;
           console.warn('[sheet-context] readAppPrefs failed; using local fallback', err);
         }
-        if (cancelled || bootstrapController.signal.aborted) return;
+        if (!isStillActive()) return;
         setRetryStatus(null);
         if (prefsResult?.prefs.sheetId) {
           prefsFileIdRef.current = prefsResult.fileId;
+          resolvedGenerationRef.current = forGeneration;
           setSheetIdState(prefsResult.prefs.sheetId);
           if (email) persistSheetIdForUser(email, prefsResult.prefs.sheetId);
           // Load EXPLICITLY with the resolved id. Relying on the sheetId-change
           // effect breaks when the resolved id equals the initial fallback id
           // (React bails on identical state -> effect never fires -> status
           // stuck on 'loading' = permanent "Waiting on sheet data"). (#1)
-          if (!cancelled && !bootstrapController.signal.aborted) {
-            await loadAllFor(prefsResult.prefs.sheetId);
-          }
+          if (isStillActive()) await loadAllFor(prefsResult.prefs.sheetId);
           return;
         }
         // No prefs file yet (first ever sign-in for this account, OR an
@@ -353,7 +449,8 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
         // (2) Local fallback chain.
         const fallback = resolveLocalFallback(email);
         if (fallback) {
-          if (cancelled || bootstrapController.signal.aborted) return;
+          if (!isStillActive()) return;
+          resolvedGenerationRef.current = forGeneration;
           setSheetIdState(fallback);
           if (email) persistSheetIdForUser(email, fallback);
           // Best-effort persist to Drive — don't block the user on this. Not when the
@@ -363,14 +460,13 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
               const fileId = await run((t) =>
                 writeAppPrefs(t, { sheetId: fallback }, prefsFileIdRef.current ?? undefined),
               );
-              if (!cancelled) prefsFileIdRef.current = fileId;
+              if (isStillActive()) prefsFileIdRef.current = fileId;
             } catch (err) {
+              if (isAccountSwitchedError(err) || !isStillActive()) return;
               console.warn('[sheet-context] initial writeAppPrefs failed', err);
             }
           }
-          if (!cancelled && !bootstrapController.signal.aborted) {
-            await loadAllFor(fallback);
-          }
+          if (isStillActive()) await loadAllFor(fallback);
           return;
         }
 
@@ -386,19 +482,21 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
             onRetry: handleBootstrapRetry,
           }),
         );
-        if (cancelled || bootstrapController.signal.aborted) return;
+        if (!isStillActive()) return;
         setRetryStatus(null);
         if (discovered.length > 0) {
           const chosen = discovered[0];
           if (!chosen) throw new Error('Drive search returned an empty entry');
+          resolvedGenerationRef.current = forGeneration;
           setSheetIdState(chosen.id);
           persistSheetIdForUser(email, chosen.id);
           try {
             const fileId = await run((t) =>
               writeAppPrefs(t, { sheetId: chosen.id }, prefsFileIdRef.current ?? undefined),
             );
-            if (!cancelled) prefsFileIdRef.current = fileId;
+            if (isStillActive()) prefsFileIdRef.current = fileId;
           } catch (err) {
+            if (isAccountSwitchedError(err) || !isStillActive()) return;
             console.warn('[sheet-context] initial writeAppPrefs failed', err);
           }
           return;
@@ -406,17 +504,19 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
 
         // (4) Auto-provision a fresh sheet.
         const newId = await provisionNewSheet();
-        if (cancelled || bootstrapController.signal.aborted) return;
+        if (!isStillActive()) return;
+        resolvedGenerationRef.current = forGeneration;
         try {
           const fileId = await run((t) =>
             writeAppPrefs(t, { sheetId: newId }, prefsFileIdRef.current ?? undefined),
           );
-          if (!cancelled) prefsFileIdRef.current = fileId;
+          if (isStillActive()) prefsFileIdRef.current = fileId;
         } catch (err) {
+          if (isAccountSwitchedError(err) || !isStillActive()) return;
           console.warn('[sheet-context] writeAppPrefs after provision failed', err);
         }
       } catch (err) {
-        if (cancelled || bootstrapController.signal.aborted) return;
+        if (isAccountSwitchedError(err) || !isStillActive()) return;
         setRetryStatus(null);
         setStatus('error');
         setError(
@@ -436,19 +536,27 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
       loadControllerRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authStatus, email, bootstrapAttempt]);
+  }, [authStatus, email, accountGeneration, bootstrapAttempt]);
 
   // Re-run loadAll whenever sheetId changes while signed in.
   useEffect(() => {
     if (authStatus !== 'signed-in') return;
     if (!sheetId) return;
+    if (resolvedGenerationRef.current !== accountGeneration) return;
     // Skip if the bootstrap (or an explicit setSheetId) already loaded or
-    // attempted this exact sheet — avoids a redundant double-fetch when
-    // bootstrap's loadAllFor completes or fails before the sheetId commit.
-    if (loadedRef.current === sheetId || latestRequestedSheetIdRef.current === sheetId) return;
+    // attempted this exact sheet for the current account — avoids a redundant
+    // double-fetch when bootstrap's loadAllFor completes or fails before the
+    // sheetId commit. Still fires when the user switches to a different sheet.
+    if (
+      (loadedRef.current === sheetId && loadedEmailRef.current === emailRef.current) ||
+      (latestRequestedRef.current?.sheetId === sheetId &&
+        latestRequestedRef.current?.generation === accountGeneration)
+    ) {
+      return;
+    }
     void loadAll();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sheetId, authStatus]);
+  }, [sheetId, authStatus, accountGeneration]);
 
   const setTimezone = useCallback(
     async (tz: string): Promise<void> => {
@@ -484,6 +592,8 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
       setTimezone,
       setDisplayMode,
       createNewSheetForUser,
+      accountGeneration,
+      getAccountGeneration,
     }),
     [
       sheetId,
@@ -500,6 +610,8 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
       setTimezone,
       setDisplayMode,
       createNewSheetForUser,
+      accountGeneration,
+      getAccountGeneration,
     ],
   );
 
