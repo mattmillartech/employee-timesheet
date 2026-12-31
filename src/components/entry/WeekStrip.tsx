@@ -10,6 +10,7 @@ export type WeekStripProps = {
   sunday: Date;
   selectedDate: string;
   slotsByDate: Map<string, Slot[]>;
+  errorsByDate?: Map<string, number>;
   onSelect: (iso: string) => void;
 };
 
@@ -17,6 +18,7 @@ export function WeekStrip({
   sunday,
   selectedDate,
   slotsByDate,
+  errorsByDate,
   onSelect,
 }: WeekStripProps): JSX.Element {
   const days = Array.from({ length: 7 }, (_, i) => addDays(sunday, i));
@@ -40,30 +42,54 @@ export function WeekStrip({
       {days.map((d, i) => {
         const iso = toISODate(d);
         const total = (slotsByDate.get(iso) ?? []).reduce((sum, s) => sum + s.hours, 0);
+        const errorCount = errorsByDate?.get(iso) ?? 0;
+        const hasErrors = errorCount > 0;
         const isSelected = iso === selectedDate;
         const hasEntries = total !== 0;
+        const dayLabel = DAY_ABBREVIATIONS[i];
+        const dateNum = format(d, 'd');
+        const errorLabel =
+          errorCount === 1 ? '1 unsaved error' : `${errorCount} unsaved errors`;
         return (
           <button
             key={iso}
             role="tab"
             aria-selected={isSelected ? 'true' : 'false'}
+            aria-label={
+              hasErrors
+                ? `${dayLabel} ${dateNum}, ${hasEntries ? `${formatHours(total)}h` : 'no entries'}, ${errorLabel}`
+                : undefined
+            }
             tabIndex={isSelected ? 0 : -1}
             type="button"
             onClick={() => onSelect(iso)}
             className={clsx(
-              'flex flex-col items-center justify-center rounded-lg border py-3 px-2 transition-colors',
+              'relative flex flex-col items-center justify-center rounded-lg border py-3 px-2 transition-colors',
               isSelected
                 ? 'bg-primary text-primary-fg border-primary shadow-sm'
-                : 'bg-surface border-border hover:bg-surface-2',
+                : hasErrors
+                  ? 'bg-danger/5 border-danger/60 hover:bg-danger/10'
+                  : 'bg-surface border-border hover:bg-surface-2',
             )}
           >
+            {hasErrors ? (
+              <span
+                aria-hidden="true"
+                className={clsx(
+                  'absolute top-1.5 right-1.5 inline-flex items-center justify-center min-w-4 h-4 px-1 rounded-full text-[10px] font-semibold leading-none',
+                  isSelected ? 'bg-primary-fg text-danger' : 'bg-danger text-primary-fg',
+                )}
+              >
+                !
+              </span>
+            ) : null}
             <span
               className={clsx(
                 'text-xs font-medium tracking-wide',
                 isSelected ? 'text-primary-fg/90' : 'text-muted',
               )}
             >
-              {DAY_ABBREVIATIONS[i]}
+              {dayLabel}
             </span>
             <span
               className={clsx(
@@ -71,16 +97,18 @@ export function WeekStrip({
                 isSelected ? 'text-primary-fg' : 'text-fg',
               )}
             >
-              {format(d, 'd')}
+              {dateNum}
             </span>
             <span
               className={clsx(
                 'text-xs tabular-nums mt-1',
                 isSelected
                   ? 'text-primary-fg/90'
-                  : hasEntries
-                    ? 'text-success'
-                    : 'text-muted/60',
+                  : hasErrors
+                    ? 'text-danger font-medium'
+                    : hasEntries
+                      ? 'text-success'
+                      : 'text-muted/60',
               )}
             >
               {hasEntries ? `${formatHours(total)}h` : '—'}
