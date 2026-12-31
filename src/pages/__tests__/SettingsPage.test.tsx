@@ -42,9 +42,13 @@ vi.mock('@/contexts/SheetContext', () => ({
   }),
 }));
 
-vi.mock('@/hooks/useSheetData', () => ({
-  useSheetRunner: () => <T,>(fn: (token: string) => Promise<T>): Promise<T> => fn('test-token'),
-}));
+vi.mock('@/hooks/useSheetData', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/hooks/useSheetData')>();
+  return {
+    ...actual,
+    useSheetRunner: () => <T,>(fn: (token: string) => Promise<T>): Promise<T> => fn('test-token'),
+  };
+});
 
 vi.mock('sonner', () => ({
   toast: {
