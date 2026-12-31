@@ -31,9 +31,13 @@ vi.mock('@/contexts/SheetContext', () => ({
   }),
 }));
 
-vi.mock('@/hooks/useSheetData', () => ({
-  useSheetRunner: () => mockRun,
-}));
+vi.mock('@/hooks/useSheetData', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/hooks/useSheetData')>();
+  return {
+    ...actual,
+    useSheetRunner: () => mockRun,
+  };
+});
 
 vi.mock('sonner', () => ({
   toast: {

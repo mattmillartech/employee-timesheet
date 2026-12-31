@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router';
 import { toast } from 'sonner';
 import { ArrowLeft, RefreshCw, FileSpreadsheet } from 'lucide-react';
 import { useSheet } from '@/contexts/SheetContext';
-import { useSheetRunner } from '@/hooks/useSheetData';
+import { isAccountSwitchedError, useSheetRunner } from '@/hooks/useSheetData';
 import { DashboardFilters } from '@/components/dashboard/DashboardFilters';
 import { WeekViewTable } from '@/components/dashboard/WeekViewTable';
 import { RangeSummaryTable } from '@/components/dashboard/RangeSummaryTable';
@@ -90,6 +90,7 @@ export function DashboardPage(): JSX.Element {
         setWithoutTab(employeesToLoad.filter((e) => !map.has(e.tabName)).map((e) => e.displayName));
         setHasLoaded(true);
       } catch (err) {
+        if (isAccountSwitchedError(err)) return;
         if (isLatest()) setLoadError(err instanceof Error ? err.message : String(err));
       } finally {
         if (isLatest()) setLoading(false);
@@ -225,6 +226,7 @@ export function DashboardPage(): JSX.Element {
       await run((t) => initOrRebuildDashboardTab(sheetId, activeEmployees, t));
       toast.success('Dashboard tab rebuilt in the Google Sheet.');
     } catch (err) {
+      if (isAccountSwitchedError(err)) return;
       toast.error(`Sync failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setSyncing(false);
