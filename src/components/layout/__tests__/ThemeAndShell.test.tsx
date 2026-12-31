@@ -22,7 +22,9 @@ vi.mock('@/contexts/AuthContext', () => ({
     status: mockAuthStatus,
     email: 'alex@company.com',
     error: null,
+    accountGeneration: 0,
     signIn: vi.fn(),
+    cancelSignIn: vi.fn(),
     signOut: vi.fn(),
   }),
 }));

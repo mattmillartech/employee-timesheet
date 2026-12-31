@@ -9,6 +9,17 @@ export class SheetsApiError extends Error {
   }
 }
 
+export class AccountSwitchedError extends Error {
+  public constructor() {
+    super('Signed-in account changed before the request completed.');
+    this.name = 'AccountSwitchedError';
+  }
+}
+
+export function isAccountSwitchedError(err: unknown): err is AccountSwitchedError {
+  return err instanceof AccountSwitchedError;
+}
+
 export type ResilientFetchOptions = {
   /** Human-readable API name for plain-language error messages. */
   serviceName?: string;
