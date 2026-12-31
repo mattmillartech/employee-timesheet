@@ -469,5 +469,6 @@ describe('AuthContext token timeouts, prompt isolation, and in-place reauth', ()
       expect(screen.getByTestId('employees-list').textContent).toBe('Bob');
     });
     expect(sheetRef.sheetId).toBe('sheet-bob');
+    expect((screen.getByLabelText('Unsaved note') as HTMLInputElement).value).toBe('');
   });
 });

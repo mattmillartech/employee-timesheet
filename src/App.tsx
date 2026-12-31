@@ -91,7 +91,7 @@ function ReauthBanner({
 }
 
 export function App(): JSX.Element {
-  const { status, email, error, signIn, cancelSignIn, signOut } = useAuth();
+  const { status, email, error, accountGeneration, signIn, cancelSignIn, signOut } = useAuth();
 
   if (status === 'bootstrapping') {
     return fullScreenLoadingFallback;
@@ -113,7 +113,7 @@ export function App(): JSX.Element {
 
   return (
     <>
-      <AppShell>
+      <AppShell key={accountGeneration}>
         {isInPlaceReauth ? (
           <ReauthBanner
             email={email}

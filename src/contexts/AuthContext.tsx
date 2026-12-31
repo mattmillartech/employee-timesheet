@@ -34,12 +34,16 @@ export type AuthState = {
   /** Millisecond epoch at which the current access token expires. */
   expiresAt: number | null;
   error: string | null;
+  /** Monotonic generation bumped on sign-in of a different account or sign-out. */
+  accountGeneration: number;
 };
 
 type AuthContextValue = AuthState & {
   signIn: () => void;
   cancelSignIn: () => void;
   signOut: () => void;
+  /** Synchronously reads the current account generation for async fencing. */
+  getAccountGeneration: () => number;
   /**
    * Returns a valid access token. If the current one is expired or missing,
    * silently refreshes via GIS `prompt: ''`. Throws if the user is not signed in.
@@ -49,12 +53,17 @@ type AuthContextValue = AuthState & {
 
 type TokenPrompt = '' | 'consent';
 
+type TokenResult = {
+  token: string;
+  expiresAt: number;
+};
+
 type ActiveTokenRequest = {
   id: number;
   clientId: number;
   prompt: TokenPrompt;
-  promise: Promise<string>;
-  resolve: (token: string) => void;
+  promise: Promise<TokenResult>;
+  resolve: (result: TokenResult) => void;
   reject: (err: Error) => void;
   timeoutId: number | null;
 };
@@ -127,6 +136,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
     email: null,
     expiresAt: null,
     error: null,
+    accountGeneration: 0,
   });
 
   // Persisted across reloads via localStorage (writes happen on every token
@@ -134,6 +144,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
   const tokenRef = useRef<string | null>(null);
   const tokenExpiresAtRef = useRef<number | null>(null);
   const emailRef = useRef<string | null>(null);
+  const accountGenerationRef = useRef(0);
   const tokenClientRef = useRef<{ client: GisTokenClient; clientId: number } | null>(null);
   const clientIdRef = useRef(0);
   const requestIdRef = useRef(0);
@@ -143,6 +154,8 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
   // promise, while an interactive 'consent' request supersedes any in-flight
   // silent refresh immediately.
   const inFlightRef = useRef<ActiveTokenRequest | null>(null);
+
+  const getAccountGeneration = useCallback((): number => accountGenerationRef.current, []);
 
   const persistCurrent = useCallback((): void => {
     if (tokenRef.current && tokenExpiresAtRef.current && emailRef.current) {
@@ -199,11 +212,17 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
           // getToken) decides how this failure affects UI state.
           return;
         }
-        tokenRef.current = response.access_token;
-        tokenExpiresAtRef.current = Date.now() + response.expires_in * 1000;
-        persistCurrent();
+        const expiresAt = Date.now() + response.expires_in * 1000;
+        // For interactive consent, defer updating tokenRef and localStorage
+        // until completeSignIn verifies userinfo and allowlist, so queued
+        // operations from a prior account can never read a new account's token.
+        if (active.prompt === '') {
+          tokenRef.current = response.access_token;
+          tokenExpiresAtRef.current = expiresAt;
+          persistCurrent();
+        }
         clearActiveRequest(active);
-        active.resolve(response.access_token);
+        active.resolve({ token: response.access_token, expiresAt });
       },
       error_callback: (err) => {
         const active = inFlightRef.current;
@@ -218,26 +237,29 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
   }, [clearActiveRequest, persistCurrent]);
 
   const requestToken = useCallback(
-    (prompt: TokenPrompt): Promise<string> => {
+    (prompt: TokenPrompt): Promise<TokenResult> => {
       const existing = inFlightRef.current;
       if (existing) {
         // Prompt isolation: never coalesce an interactive consent flow onto a
-        // silent refresh that may be stalled. Supersede the silent request
-        // first so the user's click invokes GIS immediately.
+        // silent refresh that may be stalled, and never coalesce a silent
+        // refresh onto an interactive consent flow that may authenticate a
+        // different account.
         if (prompt === 'consent' && existing.prompt === '') {
           abandonActiveRequest(
             existing,
             new Error('Silent token refresh superseded by interactive sign-in.'),
           );
+        } else if (prompt === '' && existing.prompt === 'consent') {
+          return Promise.reject(new Error('Interactive sign-in is in progress.'));
         } else {
           return existing.promise;
         }
       }
 
       const id = ++requestIdRef.current;
-      let resolveFn!: (token: string) => void;
+      let resolveFn!: (result: TokenResult) => void;
       let rejectFn!: (err: Error) => void;
-      const promise = new Promise<string>((resolve, reject) => {
+      const promise = new Promise<TokenResult>((resolve, reject) => {
         resolveFn = resolve;
         rejectFn = reject;
       });
@@ -298,35 +320,55 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
       const hasAllowlist = ENV.allowedGoogleEmails.length > 0;
       const allowed = !hasAllowlist || ENV.allowedGoogleEmails.includes(email);
       if (!allowed) {
-        if (window.google && tokenRef.current) {
-          window.google.accounts.oauth2.revoke(tokenRef.current, () => undefined);
+        if (window.google) {
+          window.google.accounts.oauth2.revoke(token, () => undefined);
         }
+        accountGenerationRef.current += 1;
         tokenRef.current = null;
         tokenExpiresAtRef.current = null;
         emailRef.current = null;
         clearStoredSession();
-        setState({ status: 'unauthorized', email, expiresAt: null, error: null });
+        setState({
+          status: 'unauthorized',
+          email,
+          expiresAt: null,
+          error: null,
+          accountGeneration: accountGenerationRef.current,
+        });
         return;
       }
+      const prevEmail = emailRef.current?.toLowerCase() ?? null;
+      if (prevEmail !== email) {
+        accountGenerationRef.current += 1;
+      }
+      tokenRef.current = token;
+      tokenExpiresAtRef.current = expiresAt;
       emailRef.current = email;
       persistCurrent();
-      setState({ status: 'signed-in', email, expiresAt, error: null });
+      setState({
+        status: 'signed-in',
+        email,
+        expiresAt,
+        error: null,
+        accountGeneration: accountGenerationRef.current,
+      });
     },
     [persistCurrent],
   );
 
   const signIn = useCallback((): void => {
     const activeEmail = emailRef.current;
-    setState({
+    setState((prev) => ({
       status: 'signing-in',
       email: activeEmail,
       expiresAt: null,
       error: null,
-    });
+      accountGeneration: prev.accountGeneration,
+    }));
     void (async () => {
       try {
-        const token = await requestToken('consent');
-        await completeSignIn(token, tokenExpiresAtRef.current ?? Date.now() + 3_600_000);
+        const { token, expiresAt } = await requestToken('consent');
+        await completeSignIn(token, expiresAt);
       } catch (err) {
         setState((prev) => {
           // If cancelSignIn or signOut already left signing-in, keep that state.
@@ -338,6 +380,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
               email: emailRef.current,
               expiresAt: null,
               error: message,
+              accountGeneration: prev.accountGeneration,
             };
           }
           return {
@@ -345,6 +388,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
             email: null,
             expiresAt: null,
             error: message,
+            accountGeneration: prev.accountGeneration,
           };
         });
       }
@@ -364,6 +408,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
           email: emailRef.current,
           expiresAt: null,
           error: 'Sign-in was cancelled. Click Sign in with Google to try again.',
+          accountGeneration: prev.accountGeneration,
         };
       }
       return {
@@ -371,11 +416,13 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
         email: null,
         expiresAt: null,
         error: 'Sign-in was cancelled. Click Sign in with Google to try again.',
+        accountGeneration: prev.accountGeneration,
       };
     });
   }, [abandonActiveRequest]);
 
   const signOut = useCallback((): void => {
+    accountGenerationRef.current += 1;
     if (inFlightRef.current) {
       abandonActiveRequest(inFlightRef.current, new Error('Signed out.'));
     }
@@ -387,7 +434,13 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
     tokenExpiresAtRef.current = null;
     emailRef.current = null;
     clearStoredSession();
-    setState({ status: 'signed-out', email: null, expiresAt: null, error: null });
+    setState({
+      status: 'signed-out',
+      email: null,
+      expiresAt: null,
+      error: null,
+      accountGeneration: accountGenerationRef.current,
+    });
   }, [abandonActiveRequest]);
 
   const getToken = useCallback(
@@ -398,7 +451,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
         token !== null && expiresAt !== null && expiresAt - TOKEN_EXPIRY_BUFFER_MS > Date.now();
       if (!forceRefresh && stillValid) return token;
       try {
-        const fresh = await requestToken('');
+        const { token: fresh } = await requestToken('');
         persistCurrent();
         setState((prev) => ({ ...prev, expiresAt: tokenExpiresAtRef.current }));
         return fresh;
@@ -421,13 +474,16 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
                 email: emailRef.current,
                 expiresAt: null,
                 error: 'Your session expired. Sign in with Google to continue.',
+                accountGeneration: prev.accountGeneration,
               };
             }
+            accountGenerationRef.current += 1;
             return {
               status: 'signed-out',
               email: null,
               expiresAt: null,
               error: 'Your session expired. Please sign in again.',
+              accountGeneration: accountGenerationRef.current,
             };
           });
         }
@@ -453,17 +509,26 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
     let cancelled = false;
     const stored = readStoredSession();
     if (!stored) {
-      setState({ status: 'signed-out', email: null, expiresAt: null, error: null });
+      setState({
+        status: 'signed-out',
+        email: null,
+        expiresAt: null,
+        error: null,
+        accountGeneration: accountGenerationRef.current,
+      });
       return;
     }
+    const normalizedEmail = stored.email.toLowerCase();
+    accountGenerationRef.current += 1;
     tokenRef.current = stored.token;
     tokenExpiresAtRef.current = stored.expiresAt;
-    emailRef.current = stored.email;
+    emailRef.current = normalizedEmail;
     setState({
       status: 'signed-in',
-      email: stored.email,
+      email: normalizedEmail,
       expiresAt: stored.expiresAt,
       error: null,
+      accountGeneration: accountGenerationRef.current,
     });
     // If the access token is past its useful life, kick off a silent refresh
     // in the background. We don't block the UI on this — the user is already
@@ -564,8 +629,8 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
   }, []);
 
   const value = useMemo<AuthContextValue>(
-    () => ({ ...state, signIn, cancelSignIn, signOut, getToken }),
-    [state, signIn, cancelSignIn, signOut, getToken],
+    () => ({ ...state, signIn, cancelSignIn, signOut, getAccountGeneration, getToken }),
+    [state, signIn, cancelSignIn, signOut, getAccountGeneration, getToken],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
