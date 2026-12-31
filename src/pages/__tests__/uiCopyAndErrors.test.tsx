@@ -17,6 +17,7 @@ const mockAuthState = {
   expiresAt: null as number | null,
   error: null as string | null,
   signIn: vi.fn(),
+  cancelSignIn: vi.fn(),
   signOut: vi.fn(),
   getToken: vi.fn(async () => 'test-token'),
 };
@@ -62,9 +63,13 @@ vi.mock('@/contexts/SheetContext', () => ({
 
 const mockRun = <T,>(op: (token: string) => Promise<T>): Promise<T> => op('test-token');
 
-vi.mock('@/hooks/useSheetData', () => ({
-  useSheetRunner: () => mockRun,
-}));
+vi.mock('@/hooks/useSheetData', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/hooks/useSheetData')>();
+  return {
+    ...actual,
+    useSheetRunner: () => mockRun,
+  };
+});
 
 vi.mock('@/lib/constants', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/constants')>();
