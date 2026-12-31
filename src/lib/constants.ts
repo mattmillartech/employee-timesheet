@@ -49,6 +49,15 @@ export const TOKEN_EXPIRY_BUFFER_MS = 60_000;
  * on an on-demand refresh that might land in the popup-blocked path.
  */
 export const TOKEN_PROACTIVE_REFRESH_MS = 5 * 60_000;
+/**
+ * Upper bound for silent GIS token refreshes (`prompt: ''`). Normal hidden
+ * iframe refreshes complete in 1-3 seconds; 15 seconds covers slow mobile or
+ * high-latency connections without leaving API calls or manual sign-in wedged
+ * indefinitely when GIS never invokes callback or error_callback. Never applied
+ * to interactive `prompt: 'consent'` flows where the user is still completing
+ * Google sign-in.
+ */
+export const SILENT_TOKEN_REFRESH_TIMEOUT_MS = 15_000;
 
 export const DAY_ABBREVIATIONS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
 
