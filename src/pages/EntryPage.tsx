@@ -12,6 +12,7 @@ import { DayPanel } from '@/components/entry/DayPanel';
 import {
   appendRows,
   deleteRow,
+  isAccountSwitchedError,
   readEmployeeRow,
   readEmployeeSlots,
   SheetsApiError,
@@ -77,9 +78,24 @@ function newSlot(date: string, slotType: SlotType): Slot {
 
 export function EntryPage(): JSX.Element {
   const { email: authEmail } = useAuth();
-  const { sheetId, activeEmployees, settings, status } = useSheet();
+  const {
+    sheetId,
+    activeEmployees,
+    settings,
+    status,
+    accountGeneration = 0,
+    getAccountGeneration,
+  } = useSheet();
   const run = useSheetRunner();
   const [searchParams] = useSearchParams();
+
+  const accountGenerationRef = useRef(accountGeneration);
+  accountGenerationRef.current = accountGeneration;
+  const prevAccountGenerationRef = useRef(accountGeneration);
+  const readAccountGeneration = useCallback(
+    (): number => (getAccountGeneration ? getAccountGeneration() : accountGenerationRef.current),
+    [getAccountGeneration],
+  );
 
   const [selectedTab, setSelectedTab] = useState<string>('');
   const [slots, setSlots] = useState<Slot[]>([]);
@@ -279,9 +295,11 @@ export function EntryPage(): JSX.Element {
 
   const reload = useCallback(async (): Promise<void> => {
     if (!selectedTab || !sheetId) return;
+    if (!activeEmployees.some((e) => e.tabName === selectedTab)) return;
     const forSheetId = sheetId;
     const forTab = selectedTab;
     const list = tabQueueKey(forSheetId, forTab);
+    const forGeneration = accountGenerationRef.current;
     const forEpoch = tabEpochRef.current;
     const captured = captureSession();
     if (!captured) return;
@@ -289,6 +307,7 @@ export function EntryPage(): JSX.Element {
     const isCurrent = (): boolean =>
       mountedRef.current &&
       isEntryDraftSessionActive(session, expected) &&
+      readAccountGeneration() === forGeneration &&
       list === listOnScreenRef.current &&
       tabEpochRef.current === forEpoch;
     setLoading(true);
@@ -300,7 +319,7 @@ export function EntryPage(): JSX.Element {
         const fresh = await runForSession(session, expected, (t) =>
           readEmployeeSlots(forSheetId, forTab, t, { bypassCache: true }),
         );
-        // The user may have switched employees or signed out mid-fetch — drop stale results.
+        // The user may have switched employees, accounts, or signed out mid-fetch — drop stale results.
         if (!isCurrent()) return;
         if (loadedTabRef.current !== forTab) {
           // Back at this employee: empty rows from the last visit are not worth keeping.
@@ -317,12 +336,38 @@ export function EntryPage(): JSX.Element {
         }
       });
     } catch (err) {
-      if (err instanceof StaleEntrySessionError) return;
+      if (err instanceof StaleEntrySessionError || isAccountSwitchedError(err)) return;
       if (isCurrent()) setLoadError(err instanceof Error ? err.message : String(err));
     } finally {
       if (isCurrent()) setLoading(false);
     }
-  }, [captureSession, runForSession, sheetId, selectedTab, takeFresh, updateSlots, markPending]);
+  }, [
+    activeEmployees,
+    captureSession,
+    readAccountGeneration,
+    runForSession,
+    sheetId,
+    selectedTab,
+    takeFresh,
+    updateSlots,
+    markPending,
+  ]);
+
+  // Reset local EntryPage refs and UI state if the account changes while mounted
+  // (e.g., if EntryPage is rendered outside an account-keyed AppShell).
+  useEffect(() => {
+    if (prevAccountGenerationRef.current === accountGeneration) return;
+    prevAccountGenerationRef.current = accountGeneration;
+    tabEpochRef.current += 1;
+    loadedTabRef.current = '';
+    smartDefaultAppliedRef.current = '';
+    routeEmployeeAppliedRef.current = '';
+    setSelectedTab('');
+    setSlots([]);
+    setPending({});
+    setLoadError(null);
+    setLoading(false);
+  }, [accountGeneration]);
 
   // When the employee, sheet, or account changes, wipe any slot state left over
   // from the previous view, bump the tab epoch (so a read for the previous
@@ -650,14 +695,15 @@ export function EntryPage(): JSX.Element {
       const forTab = selectedTabRef.current;
       if (!forTab || !forSheetId) return;
       const list = tabQueueKey(forSheetId, forTab);
+      const forGeneration = accountGenerationRef.current;
       const key = entryKey(list, slotId);
       const captured = captureSession();
       if (!captured) return;
       const { session, expected } = captured;
+      const isSameAccount = (): boolean =>
+        isEntryDraftSessionActive(session, expected) && readAccountGeneration() === forGeneration;
       const onScreen = (): boolean =>
-        mountedRef.current &&
-        isEntryDraftSessionActive(session, expected) &&
-        listOnScreenRef.current === list;
+        mountedRef.current && isSameAccount() && listOnScreenRef.current === list;
       // New rows (no rowIndex yet) wait for a complete start + end pair before
       // appending. Existing rows always write through, even if one field is
       // still malformed — otherwise a row that landed in the sheet with a
@@ -673,7 +719,7 @@ export function EntryPage(): JSX.Element {
       session.queued.add(key);
 
       await session.queue.enqueue(list, async () => {
-        if (!isEntryDraftSessionActive(session, expected)) return;
+        if (!isSameAccount()) return;
         session.queued.delete(key);
         const slot = findSlot(session, list, slotId);
         if (session.deleted.has(key) || (slot && !canWrite(slot))) {
@@ -682,13 +728,17 @@ export function EntryPage(): JSX.Element {
         }
         try {
           await writeSlot(session, expected, forSheetId, forTab, list, slotId);
-          if (!isEntryDraftSessionActive(session, expected)) return;
+          if (!isSameAccount()) return;
           // An edit made meanwhile has its own write in the queue by now.
           if (session.queued.has(key)) return;
           session.failed.delete(key);
           if (onScreen()) clearPending(slotId);
         } catch (err) {
-          if (err instanceof StaleEntrySessionError || !isEntryDraftSessionActive(session, expected)) {
+          if (
+            err instanceof StaleEntrySessionError ||
+            isAccountSwitchedError(err) ||
+            !isSameAccount()
+          ) {
             return;
           }
           const msg = err instanceof Error ? err.message : String(err);
@@ -703,7 +753,7 @@ export function EntryPage(): JSX.Element {
         }
       });
     },
-    [captureSession, sheetId, findSlot, writeSlot, markPending, clearPending],
+    [captureSession, sheetId, readAccountGeneration, findSlot, writeSlot, markPending, clearPending],
   );
 
   const handleSlotChange = useCallback(
@@ -724,17 +774,18 @@ export function EntryPage(): JSX.Element {
       const forTab = selectedTabRef.current;
       if (!forTab || !forSheetId) return;
       const list = tabQueueKey(forSheetId, forTab);
+      const forGeneration = accountGenerationRef.current;
       const key = entryKey(list, slotId);
       const captured = captureSession();
       if (!captured) return;
       const { session, expected } = captured;
+      const isSameAccount = (): boolean =>
+        isEntryDraftSessionActive(session, expected) && readAccountGeneration() === forGeneration;
       const onScreen = (): boolean =>
-        mountedRef.current &&
-        isEntryDraftSessionActive(session, expected) &&
-        listOnScreenRef.current === list;
+        mountedRef.current && isSameAccount() && listOnScreenRef.current === list;
       markPending(slotId, { saving: true, error: null });
       await session.queue.enqueue(list, async () => {
-        if (!isEntryDraftSessionActive(session, expected)) return;
+        if (!isSameAccount()) return;
         try {
           // The entry leaves the screen only after the sheet confirmed: a user who
           // deletes and then navigates would otherwise see it come back.
@@ -744,11 +795,11 @@ export function EntryPage(): JSX.Element {
           const row = inSheet
             ? (await lookUp(session, expected, forSheetId, forTab, list, slotId))?.rowIndex
             : undefined;
-          if (!isEntryDraftSessionActive(session, expected)) return;
+          if (!isSameAccount()) return;
           if (row !== undefined) {
             await runForSession(session, expected, (t) => deleteRow(forSheetId, forTab, row, t));
           }
-          if (!isEntryDraftSessionActive(session, expected)) return;
+          if (!isSameAccount()) return;
           // Rows below move up by one in the sheet, so they do here too.
           updateSlots(session, expected, list, (prev) =>
             prev
@@ -766,7 +817,11 @@ export function EntryPage(): JSX.Element {
           session.failed.delete(key);
           if (onScreen()) clearPending(slotId);
         } catch (err) {
-          if (err instanceof StaleEntrySessionError || !isEntryDraftSessionActive(session, expected)) {
+          if (
+            err instanceof StaleEntrySessionError ||
+            isAccountSwitchedError(err) ||
+            !isSameAccount()
+          ) {
             return;
           }
           const msg = err instanceof Error ? err.message : String(err);
@@ -781,7 +836,17 @@ export function EntryPage(): JSX.Element {
         }
       });
     },
-    [captureSession, runForSession, sheetId, updateSlots, findSlot, lookUp, markPending, clearPending],
+    [
+      captureSession,
+      runForSession,
+      sheetId,
+      readAccountGeneration,
+      updateSlots,
+      findSlot,
+      lookUp,
+      markPending,
+      clearPending,
+    ],
   );
 
   const handleAddSlot = useCallback(
