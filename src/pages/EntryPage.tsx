@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState, type JSX } fr
 import { toast } from 'sonner';
 import { ChevronLeft, ChevronRight, Calendar } from 'lucide-react';
 import { useSearchParams } from 'react-router';
+import { useAuth } from '@/contexts/AuthContext';
 import { useSheet } from '@/contexts/SheetContext';
 import { useSheetRunner } from '@/hooks/useSheetData';
 import { useWeekNav } from '@/hooks/useWeekNav';
@@ -21,7 +22,14 @@ import {
 import { dayAbbrev, formatWeekRange, parseISODate, toISODate } from '@/lib/dateUtils';
 import { calculateHours, formatHours, isValidHHMM } from '@/lib/timeUtils';
 import { EMPLOYEE_RANGE } from '@/lib/constants';
-import { tabQueueKey, TabWriteQueue } from '@/lib/tabWriteQueue';
+import { tabQueueKey } from '@/lib/tabWriteQueue';
+import {
+  getEntryDraftSession,
+  isEntryDraftSessionActive,
+  StaleEntrySessionError,
+  type EntryDraftIdentity,
+  type EntryDraftSession,
+} from '@/lib/entryDraftStore';
 import { joinEdit, mergeSlots, sameEntry, slotKey } from '@/lib/slotMerge';
 import { translateError, UserFacingError } from '@/lib/errorMessages';
 import type { Slot, SlotType } from '@/types';
@@ -34,10 +42,6 @@ type FocusTarget = { slotId: string; field: 'start' | 'end' };
 function entryKey(list: string, slotId: string): string {
   return `${list}::${slotId}`;
 }
-
-// Shared by every visit to the page, so a reload after coming back waits for
-// writes that are still on their way.
-const tabWriteQueue = new TabWriteQueue();
 
 /** A write that may have reached the sheet although it was reported as failed. */
 function mayHaveLanded(err: unknown): boolean {
@@ -74,6 +78,7 @@ function newSlot(date: string, slotType: SlotType): Slot {
 }
 
 export function EntryPage(): JSX.Element {
+  const { email: authEmail } = useAuth();
   const {
     sheetId,
     activeEmployees,
@@ -126,53 +131,112 @@ export function EntryPage(): JSX.Element {
   // One list per employee and sheet, named by its key in the write queue.
   const listOnScreenRef = useRef('');
   listOnScreenRef.current = tabQueueKey(sheetId, selectedTab);
-  // The local rows of every employee opened here. This is the source of truth:
-  // queued writes read it when their turn comes, also after a switch to another
-  // employee. `slots` in state is the copy that is on screen.
-  const listsRef = useRef<Map<string, Slot[]>>(new Map());
-  // The maps below are all by entryKey.
-  // Entries with a write in the queue that has not started yet. A later edit
-  // needs no second write: the first one sends the newest values.
-  const queuedRef = useRef<Set<string>>(new Set());
-  // What the sheet held for an entry when this page last looked.
-  const baseRef = useRef<Map<string, Slot>>(new Map());
-  // An update without a clear answer: the row may hold this or what it held before.
-  const triedRef = useRef<Map<string, Slot>>(new Map());
-  // New entries that were sent without a clear answer. They are looked up in the
-  // sheet before they are sent again, so an entry is never added twice.
-  const sentRef = useRef<Map<string, Slot>>(new Map());
-  // Entries whose last save failed, with the reason. Their edit must not be lost.
-  const failedRef = useRef<Map<string, string>>(new Map());
-  const deletedRef = useRef<Set<string>>(new Set());
-
-  const updateSlots = useCallback((list: string, change: (prev: Slot[]) => Slot[]): void => {
-    const next = change(listsRef.current.get(list) ?? []);
-    listsRef.current.set(list, next);
-    if (list === listOnScreenRef.current) setSlots(next);
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
   }, []);
 
+  const captureSession = useCallback((): {
+    session: EntryDraftSession;
+    expected: EntryDraftIdentity;
+  } | null => {
+    if (!authEmail) return null;
+    const expected: EntryDraftIdentity = { userEmail: authEmail };
+    const session = getEntryDraftSession();
+    if (!isEntryDraftSessionActive(session, expected)) return null;
+    return { session, expected };
+  }, [authEmail]);
+
+  const runForSession = useCallback(
+    async <T,>(
+      session: EntryDraftSession,
+      expected: EntryDraftIdentity,
+      op: (token: string) => Promise<T>,
+    ): Promise<T> => {
+      if (!isEntryDraftSessionActive(session, expected)) {
+        throw new StaleEntrySessionError();
+      }
+      const result = await run(async (token) => {
+        if (!isEntryDraftSessionActive(session, expected)) {
+          throw new StaleEntrySessionError();
+        }
+        return op(token);
+      });
+      if (!isEntryDraftSessionActive(session, expected)) {
+        throw new StaleEntrySessionError();
+      }
+      return result;
+    },
+    [run],
+  );
+
+  const updateSlots = useCallback(
+    (
+      session: EntryDraftSession,
+      expected: EntryDraftIdentity,
+      list: string,
+      change: (prev: Slot[]) => Slot[],
+    ): void => {
+      if (!isEntryDraftSessionActive(session, expected)) return;
+      const next = change(session.lists.get(list) ?? []);
+      session.lists.set(list, next);
+      if (mountedRef.current && list === listOnScreenRef.current) setSlots(next);
+    },
+    [],
+  );
+
   const findSlot = useCallback(
-    (list: string, slotId: string): Slot | undefined =>
-      listsRef.current.get(list)?.find((s) => s.slotId === slotId),
+    (session: EntryDraftSession, list: string, slotId: string): Slot | undefined =>
+      session.lists.get(list)?.find((s) => s.slotId === slotId),
     [],
   );
 
   /** Take over a fresh read. Edits that are not in the sheet yet are kept. */
   const takeFresh = useCallback(
-    (list: string, fresh: Slot[], editing?: string): void => {
-      updateSlots(list, (prev) => {
+    (
+      session: EntryDraftSession,
+      expected: EntryDraftIdentity,
+      list: string,
+      fresh: Slot[],
+      editing?: string,
+    ): void => {
+      if (!isEntryDraftSessionActive(session, expected)) return;
+      updateSlots(session, expected, list, (prev) => {
         const { slots: next, rows } = mergeSlots(prev, fresh, {
-          base: (id) => baseRef.current.get(entryKey(list, id)),
-          tried: (id) => triedRef.current.get(entryKey(list, id)),
+          base: (id) => session.base.get(entryKey(list, id)),
+          tried: (id) => session.tried.get(entryKey(list, id)),
           keepLocal: (id) =>
             id === editing ||
-            queuedRef.current.has(entryKey(list, id)) ||
-            failedRef.current.has(entryKey(list, id)),
-          sent: prev.flatMap((s) => sentRef.current.get(entryKey(list, s.slotId)) ?? []),
+            session.queued.has(entryKey(list, id)) ||
+            session.failed.has(entryKey(list, id)),
+          sent: prev.flatMap((s) => session.sent.get(entryKey(list, s.slotId)) ?? []),
         });
+        const nextById = new Map(next.map((s) => [s.slotId, s]));
         for (const [id, row] of rows) {
-          baseRef.current.set(entryKey(list, id), row);
-          deletedRef.current.delete(entryKey(list, id)); // put back by someone else
+          const key = entryKey(list, id);
+          session.base.set(key, row);
+          session.deleted.delete(key); // put back by someone else
+          const merged = nextById.get(id);
+          if (merged && sameEntry(merged, row)) {
+            session.sent.delete(key);
+            session.tried.delete(key);
+            if (session.failed.get(key)?.op === 'save') {
+              session.failed.delete(key);
+            }
+          } else if (session.sent.has(key)) {
+            // The uncertain append landed with a rowIndex; any newer local diff is now an update.
+            session.sent.delete(key);
+          }
+        }
+        const surviving = new Set(next.map((s) => entryKey(list, s.slotId)));
+        const prefix = `${list}::`;
+        for (const key of session.failed.keys()) {
+          if (key.startsWith(prefix) && !surviving.has(key)) {
+            session.failed.delete(key);
+          }
         }
         return next;
       });
@@ -233,12 +297,17 @@ export function EntryPage(): JSX.Element {
   const reload = useCallback(async (): Promise<void> => {
     if (!selectedTab || !sheetId) return;
     if (!activeEmployees.some((e) => e.tabName === selectedTab)) return;
+    const forSheetId = sheetId;
     const forTab = selectedTab;
-    const list = tabQueueKey(sheetId, forTab);
+    const list = tabQueueKey(forSheetId, forTab);
     const forGeneration = accountGenerationRef.current;
-    const queueKey = `${forGeneration}::${list}`;
     const forEpoch = tabEpochRef.current;
+    const captured = captureSession();
+    if (!captured) return;
+    const { session, expected } = captured;
     const isCurrent = (): boolean =>
+      mountedRef.current &&
+      isEntryDraftSessionActive(session, expected) &&
       readAccountGeneration() === forGeneration &&
       list === listOnScreenRef.current &&
       tabEpochRef.current === forEpoch;
@@ -246,48 +315,51 @@ export function EntryPage(): JSX.Element {
     setLoadError(null);
     try {
       // In the queue, so the read comes after writes that are still waiting.
-      await tabWriteQueue.enqueue(queueKey, async () => {
+      await session.queue.enqueue(list, async () => {
         if (!isCurrent()) return;
-        const fresh = await run((t) =>
-          readEmployeeSlots(sheetId, forTab, t, { bypassCache: true }),
+        const fresh = await runForSession(session, expected, (t) =>
+          readEmployeeSlots(forSheetId, forTab, t, { bypassCache: true }),
         );
-        // The user may have switched employees or accounts mid-fetch — drop stale results.
+        // The user may have switched employees, accounts, or signed out mid-fetch — drop stale results.
         if (!isCurrent()) return;
         if (loadedTabRef.current !== forTab) {
           // Back at this employee: empty rows from the last visit are not worth keeping.
-          updateSlots(list, (prev) =>
+          updateSlots(session, expected, list, (prev) =>
             prev.filter((s) => s.rowIndex !== undefined || s.start || s.end || s.notes),
           );
         }
         loadedTabRef.current = forTab;
-        takeFresh(list, fresh);
-        // Entries that could not be saved on the last visit say so again.
-        for (const s of listsRef.current.get(list) ?? []) {
-          const error = failedRef.current.get(entryKey(list, s.slotId));
-          if (error) markPending(s.slotId, { saving: false, error });
+        takeFresh(session, expected, list, fresh);
+        // Entries that could not be saved or deleted on the last visit say so again.
+        for (const s of session.lists.get(list) ?? []) {
+          const failure = session.failed.get(entryKey(list, s.slotId));
+          if (failure) markPending(s.slotId, { saving: false, error: failure.message });
         }
       });
     } catch (err) {
-      if (isAccountSwitchedError(err)) return;
+      if (err instanceof StaleEntrySessionError || isAccountSwitchedError(err)) return;
       if (isCurrent()) setLoadError(translateError(err, 'sheet'));
     } finally {
       if (isCurrent()) setLoading(false);
     }
-  }, [activeEmployees, run, sheetId, selectedTab, readAccountGeneration, takeFresh, updateSlots, markPending]);
+  }, [
+    activeEmployees,
+    captureSession,
+    readAccountGeneration,
+    runForSession,
+    sheetId,
+    selectedTab,
+    takeFresh,
+    updateSlots,
+    markPending,
+  ]);
 
-  // Reset all cross-account refs and state if the account changes while mounted
+  // Reset local EntryPage refs and UI state if the account changes while mounted
   // (e.g., if EntryPage is rendered outside an account-keyed AppShell).
   useEffect(() => {
     if (prevAccountGenerationRef.current === accountGeneration) return;
     prevAccountGenerationRef.current = accountGeneration;
     tabEpochRef.current += 1;
-    listsRef.current.clear();
-    queuedRef.current.clear();
-    baseRef.current.clear();
-    triedRef.current.clear();
-    sentRef.current.clear();
-    failedRef.current.clear();
-    deletedRef.current.clear();
     loadedTabRef.current = '';
     smartDefaultAppliedRef.current = '';
     routeEmployeeAppliedRef.current = '';
@@ -298,18 +370,18 @@ export function EntryPage(): JSX.Element {
     setLoading(false);
   }, [accountGeneration]);
 
-  // When the employee changes, wipe any slot state left over from the previous
-  // employee, bump the tab epoch (so a read for the previous employee is
-  // dropped; its queued writes still go out), invalidate loadedTabRef (so the merged
-  // effect skips until reload completes), and reset smart-default. Runs BEFORE the reload
-  // effect so reload() captures the new epoch.
+  // When the employee, sheet, or account changes, wipe any slot state left over
+  // from the previous view, bump the tab epoch (so a read for the previous
+  // employee is dropped; in-session queued writes still go out), invalidate
+  // loadedTabRef (so the merged effect skips until reload completes), and reset
+  // smart-default. Runs BEFORE the reload effect so reload() captures the new epoch.
   useEffect(() => {
     tabEpochRef.current += 1;
     setSlots([]);
     setPending({});
     smartDefaultAppliedRef.current = '';
     loadedTabRef.current = '';
-  }, [selectedTab, sheetId]);
+  }, [selectedTab, sheetId, authEmail]);
 
   useEffect(() => {
     void reload();
@@ -378,11 +450,16 @@ export function EntryPage(): JSX.Element {
     // slot" before typing on a blank day.
     const currentCount = (slotsByDate.get(week.selectedDate) ?? []).length;
     if (currentCount === 0) {
+      const captured = captureSession();
+      if (!captured) return;
       const fresh = newSlot(week.selectedDate, 'work');
-      updateSlots(listOnScreenRef.current, (prev) => [...prev, fresh]);
+      updateSlots(captured.session, captured.expected, listOnScreenRef.current, (prev) => [
+        ...prev,
+        fresh,
+      ]);
       pendingFocusRef.current = { slotId: fresh.slotId, field: 'start' };
     }
-  }, [loading, requestedDateISO, selectedTab, slotsByDate, updateSlots, week]);
+  }, [captureSession, loading, requestedDateISO, selectedTab, slotsByDate, updateSlots, week]);
 
   // Consume pendingFocusRef after each render — the new input has had a chance
   // to mount and register itself, so we can now focus it.
@@ -486,42 +563,71 @@ export function EntryPage(): JSX.Element {
    * tab is read. Returns the entry, or undefined when it is no longer in the sheet.
    */
   const lookUp = useCallback(
-    async (forTab: string, list: string, slotId: string): Promise<Slot | undefined> => {
+    async (
+      session: EntryDraftSession,
+      expected: EntryDraftIdentity,
+      forSheetId: string,
+      forTab: string,
+      list: string,
+      slotId: string,
+    ): Promise<Slot | undefined> => {
+      if (!isEntryDraftSessionActive(session, expected)) {
+        throw new StaleEntrySessionError();
+      }
       const key = entryKey(list, slotId);
-      const rowIndex = findSlot(list, slotId)?.rowIndex;
+      const rowIndex = findSlot(session, list, slotId)?.rowIndex;
       if (rowIndex !== undefined) {
-        const row = await run((t) => readEmployeeRow(sheetId, forTab, rowIndex, t));
-        const base = baseRef.current.get(key);
-        const tried = triedRef.current.get(key);
+        const row = await runForSession(session, expected, (t) =>
+          readEmployeeRow(forSheetId, forTab, rowIndex, t),
+        );
+        const base = session.base.get(key);
+        const tried = session.tried.get(key);
         if (row && [base, tried].some((s) => s && slotKey(s) === slotKey(row))) {
-          const now = findSlot(list, slotId);
+          const now = findSlot(session, list, slotId);
           const joined = now && joinEdit(now, tried && sameEntry(tried, row) ? tried : base, row);
           if (joined && joined !== now) {
-            updateSlots(list, (prev) => prev.map((s) => (s === now ? joined : s)));
+            updateSlots(session, expected, list, (prev) =>
+              prev.map((s) => (s === now ? joined : s)),
+            );
           }
-          baseRef.current.set(key, row);
-          return findSlot(list, slotId);
+          session.base.set(key, row);
+          return findSlot(session, list, slotId);
         }
       }
-      const fresh = await run((t) => readEmployeeSlots(sheetId, forTab, t, { bypassCache: true }));
-      takeFresh(list, fresh, slotId);
-      return findSlot(list, slotId);
+      const fresh = await runForSession(session, expected, (t) =>
+        readEmployeeSlots(forSheetId, forTab, t, { bypassCache: true }),
+      );
+      takeFresh(session, expected, list, fresh, slotId);
+      return findSlot(session, list, slotId);
     },
-    [run, sheetId, findSlot, takeFresh, updateSlots],
+    [runForSession, findSlot, takeFresh, updateSlots],
   );
 
   /** Write one entry to the sheet. Runs in the write queue. */
   const writeSlot = useCallback(
-    async (forTab: string, list: string, slotId: string): Promise<void> => {
+    async (
+      session: EntryDraftSession,
+      expected: EntryDraftIdentity,
+      forSheetId: string,
+      forTab: string,
+      list: string,
+      slotId: string,
+    ): Promise<void> => {
+      if (!isEntryDraftSessionActive(session, expected)) {
+        throw new StaleEntrySessionError();
+      }
       const key = entryKey(list, slotId);
-      const slot = await lookUp(forTab, list, slotId);
+      const slot = await lookUp(session, expected, forSheetId, forTab, list, slotId);
+      if (!isEntryDraftSessionActive(session, expected)) {
+        throw new StaleEntrySessionError();
+      }
       if (!slot) {
         throw new UserFacingError(
           'this entry is no longer in the sheet. The list now shows what is there.',
         );
       }
-      const base = slot.rowIndex === undefined ? undefined : baseRef.current.get(key);
-      const twin = (listsRef.current.get(list) ?? []).some(
+      const base = slot.rowIndex === undefined ? undefined : session.base.get(key);
+      const twin = (session.lists.get(list) ?? []).some(
         (s) => s.slotId !== slotId && s.rowIndex !== undefined && slotKey(s) === slotKey(slot),
       );
       if (twin && (!base || slotKey(base) !== slotKey(slot))) {
@@ -541,39 +647,46 @@ export function EntryPage(): JSX.Element {
 
       const rowIndex = slot.rowIndex;
       if (rowIndex !== undefined) {
-        sentRef.current.delete(key);
+        session.sent.delete(key);
         if (base && sameEntry(base, slot)) {
-          triedRef.current.delete(key);
+          session.tried.delete(key);
           return;
         }
-        triedRef.current.set(key, slot);
-        await run((t) => updateRow(sheetId, forTab, rowIndex, row, t, `A${rowIndex}:G${rowIndex}`));
-        triedRef.current.delete(key);
-        baseRef.current.set(key, slot);
+        session.tried.set(key, slot);
+        await runForSession(session, expected, (t) =>
+          updateRow(forSheetId, forTab, rowIndex, row, t, `A${rowIndex}:G${rowIndex}`),
+        );
+        session.tried.delete(key);
+        session.base.set(key, slot);
         return;
       }
 
-      sentRef.current.set(key, slot);
+      session.sent.set(key, slot);
       let added: number | null;
       try {
-        added = await run((t) => appendRows(sheetId, forTab, [row], t, EMPLOYEE_RANGE));
+        added = await runForSession(session, expected, (t) =>
+          appendRows(forSheetId, forTab, [row], t, EMPLOYEE_RANGE),
+        );
       } catch (err) {
-        if (!mayHaveLanded(err)) sentRef.current.delete(key);
+        if (err instanceof StaleEntrySessionError || !isEntryDraftSessionActive(session, expected)) {
+          throw new StaleEntrySessionError();
+        }
+        if (!mayHaveLanded(err)) session.sent.delete(key);
         throw err;
       }
       if (added === null) {
         // Google didn't say where the row went, so read the list again.
-        await lookUp(forTab, list, slotId);
+        await lookUp(session, expected, forSheetId, forTab, list, slotId);
       } else {
         const at = added;
-        baseRef.current.set(key, { ...slot, rowIndex: at });
-        updateSlots(list, (prev) =>
+        session.base.set(key, { ...slot, rowIndex: at });
+        updateSlots(session, expected, list, (prev) =>
           prev.map((s) => (s.slotId === slotId ? { ...s, rowIndex: at } : s)),
         );
       }
-      sentRef.current.delete(key);
+      session.sent.delete(key);
     },
-    [run, sheetId, lookUp, updateSlots],
+    [runForSession, lookUp, updateSlots],
   );
 
   // Every write for one employee goes through one queue, one at a time. Row
@@ -581,14 +694,19 @@ export function EntryPage(): JSX.Element {
   // turn comes, never when it was asked for.
   const persistSlot = useCallback(
     async (slotId: string): Promise<void> => {
+      const forSheetId = sheetId;
       const forTab = selectedTabRef.current;
-      if (!forTab || !sheetId) return;
-      const list = tabQueueKey(sheetId, forTab);
+      if (!forTab || !forSheetId) return;
+      const list = tabQueueKey(forSheetId, forTab);
       const forGeneration = accountGenerationRef.current;
-      const queueKey = `${forGeneration}::${list}`;
       const key = entryKey(list, slotId);
-      const isSameAccount = (): boolean => readAccountGeneration() === forGeneration;
-      const onScreen = (): boolean => isSameAccount() && listOnScreenRef.current === list;
+      const captured = captureSession();
+      if (!captured) return;
+      const { session, expected } = captured;
+      const isSameAccount = (): boolean =>
+        isEntryDraftSessionActive(session, expected) && readAccountGeneration() === forGeneration;
+      const onScreen = (): boolean =>
+        mountedRef.current && isSameAccount() && listOnScreenRef.current === list;
       // New rows (no rowIndex yet) wait for a complete start + end pair before
       // appending. Existing rows always write through, even if one field is
       // still malformed — otherwise a row that landed in the sheet with a
@@ -597,79 +715,96 @@ export function EntryPage(): JSX.Element {
       const canWrite = (s: Slot): boolean =>
         s.rowIndex !== undefined || (isValidHHMM(s.start) && isValidHHMM(s.end));
 
-      const asked = findSlot(list, slotId);
+      const asked = findSlot(session, list, slotId);
       if (!asked || !canWrite(asked)) return;
       markPending(slotId, { saving: true, error: null });
-      if (queuedRef.current.has(key)) return;
-      queuedRef.current.add(key);
+      if (session.queued.has(key)) return;
+      session.queued.add(key);
 
-      await tabWriteQueue.enqueue(queueKey, async () => {
+      await session.queue.enqueue(list, async () => {
         if (!isSameAccount()) return;
-        queuedRef.current.delete(key);
-        const slot = findSlot(list, slotId);
-        if (deletedRef.current.has(key) || (slot && !canWrite(slot))) {
+        session.queued.delete(key);
+        const slot = findSlot(session, list, slotId);
+        if (session.deleted.has(key) || (slot && !canWrite(slot))) {
           if (onScreen()) clearPending(slotId);
           return;
         }
         try {
-          await writeSlot(forTab, list, slotId);
+          await writeSlot(session, expected, forSheetId, forTab, list, slotId);
           if (!isSameAccount()) return;
           // An edit made meanwhile has its own write in the queue by now.
-          if (queuedRef.current.has(key)) return;
-          failedRef.current.delete(key);
+          if (session.queued.has(key)) return;
+          session.failed.delete(key);
           if (onScreen()) clearPending(slotId);
         } catch (err) {
-          if (isAccountSwitchedError(err) || !isSameAccount()) return;
+          if (
+            err instanceof StaleEntrySessionError ||
+            isAccountSwitchedError(err) ||
+            !isSameAccount()
+          ) {
+            return;
+          }
           const msg = translateError(err, 'sheet');
-          if (findSlot(list, slotId)) {
-            failedRef.current.set(key, msg);
+          if (findSlot(session, list, slotId)) {
+            session.failed.set(key, { op: 'save', message: msg });
             if (onScreen()) markPending(slotId, { saving: false, error: msg });
           } else {
-            failedRef.current.delete(key);
+            session.failed.delete(key);
             if (onScreen()) clearPending(slotId);
           }
           toast.error(`Save failed: ${msg}`);
         }
       });
     },
-    [sheetId, readAccountGeneration, findSlot, writeSlot, markPending, clearPending],
+    [captureSession, sheetId, readAccountGeneration, findSlot, writeSlot, markPending, clearPending],
   );
 
   const handleSlotChange = useCallback(
     (slotId: string, partial: Partial<Slot>): void => {
-      updateSlots(listOnScreenRef.current, (prev) =>
+      const captured = captureSession();
+      if (!captured) return;
+      updateSlots(captured.session, captured.expected, listOnScreenRef.current, (prev) =>
         prev.map((s) => (s.slotId === slotId ? { ...s, ...partial } : s)),
       );
       void persistSlot(slotId);
     },
-    [persistSlot, updateSlots],
+    [captureSession, persistSlot, updateSlots],
   );
 
   const handleSlotDelete = useCallback(
     async (slotId: string): Promise<void> => {
+      const forSheetId = sheetId;
       const forTab = selectedTabRef.current;
-      if (!forTab || !sheetId) return;
-      const list = tabQueueKey(sheetId, forTab);
+      if (!forTab || !forSheetId) return;
+      const list = tabQueueKey(forSheetId, forTab);
       const forGeneration = accountGenerationRef.current;
-      const queueKey = `${forGeneration}::${list}`;
       const key = entryKey(list, slotId);
-      const isSameAccount = (): boolean => readAccountGeneration() === forGeneration;
-      const onScreen = (): boolean => isSameAccount() && listOnScreenRef.current === list;
+      const captured = captureSession();
+      if (!captured) return;
+      const { session, expected } = captured;
+      const isSameAccount = (): boolean =>
+        isEntryDraftSessionActive(session, expected) && readAccountGeneration() === forGeneration;
+      const onScreen = (): boolean =>
+        mountedRef.current && isSameAccount() && listOnScreenRef.current === list;
       markPending(slotId, { saving: true, error: null });
-      await tabWriteQueue.enqueue(queueKey, async () => {
+      await session.queue.enqueue(list, async () => {
         if (!isSameAccount()) return;
         try {
           // The entry leaves the screen only after the sheet confirmed: a user who
           // deletes and then navigates would otherwise see it come back.
-          const slot = findSlot(list, slotId);
-          const inSheet = slot && (slot.rowIndex !== undefined || sentRef.current.has(key));
+          const slot = findSlot(session, list, slotId);
+          const inSheet = slot && (slot.rowIndex !== undefined || session.sent.has(key));
           // Undefined: it is gone from the sheet already, so there is nothing to delete.
-          const row = inSheet ? (await lookUp(forTab, list, slotId))?.rowIndex : undefined;
+          const row = inSheet
+            ? (await lookUp(session, expected, forSheetId, forTab, list, slotId))?.rowIndex
+            : undefined;
           if (!isSameAccount()) return;
-          if (row !== undefined) await run((t) => deleteRow(sheetId, forTab, row, t));
+          if (row !== undefined) {
+            await runForSession(session, expected, (t) => deleteRow(forSheetId, forTab, row, t));
+          }
           if (!isSameAccount()) return;
           // Rows below move up by one in the sheet, so they do here too.
-          updateSlots(list, (prev) =>
+          updateSlots(session, expected, list, (prev) =>
             prev
               .filter((s) => s.slotId !== slotId)
               .map((s) =>
@@ -678,28 +813,58 @@ export function EntryPage(): JSX.Element {
                   : s,
               ),
           );
-          deletedRef.current.add(key);
-          for (const ref of [baseRef, triedRef, sentRef, failedRef]) ref.current.delete(key);
+          session.deleted.add(key);
+          session.base.delete(key);
+          session.tried.delete(key);
+          session.sent.delete(key);
+          session.failed.delete(key);
           if (onScreen()) clearPending(slotId);
         } catch (err) {
-          if (isAccountSwitchedError(err) || !isSameAccount()) return;
+          if (
+            err instanceof StaleEntrySessionError ||
+            isAccountSwitchedError(err) ||
+            !isSameAccount()
+          ) {
+            return;
+          }
           const msg = translateError(err, 'sheet');
-          if (onScreen()) markPending(slotId, { saving: false, error: msg });
+          if (findSlot(session, list, slotId)) {
+            session.failed.set(key, { op: 'delete', message: msg });
+            if (onScreen()) markPending(slotId, { saving: false, error: msg });
+          } else {
+            session.failed.delete(key);
+            if (onScreen()) clearPending(slotId);
+          }
           toast.error(`Delete failed: ${msg}`);
         }
       });
     },
-    [run, sheetId, readAccountGeneration, updateSlots, findSlot, lookUp, markPending, clearPending],
+    [
+      captureSession,
+      runForSession,
+      sheetId,
+      readAccountGeneration,
+      updateSlots,
+      findSlot,
+      lookUp,
+      markPending,
+      clearPending,
+    ],
   );
 
   const handleAddSlot = useCallback(
-    (slotType: SlotType): Slot => {
+    (slotType: SlotType): Slot | undefined => {
+      const captured = captureSession();
+      if (!captured) return undefined;
       const fresh = newSlot(week.selectedDate, slotType);
-      updateSlots(listOnScreenRef.current, (prev) => [...prev, fresh]);
+      updateSlots(captured.session, captured.expected, listOnScreenRef.current, (prev) => [
+        ...prev,
+        fresh,
+      ]);
       pendingFocusRef.current = { slotId: fresh.slotId, field: 'start' };
       return fresh;
     },
-    [updateSlots, week.selectedDate],
+    [captureSession, updateSlots, week.selectedDate],
   );
 
   // Ctrl+Enter inside any slot row — add another work slot to the same day and
@@ -763,10 +928,29 @@ export function EntryPage(): JSX.Element {
 
   const handleSlotRetry = useCallback(
     (slotId: string): void => {
+      const captured = captureSession();
+      if (!captured) return;
+      const failure = captured.session.failed.get(entryKey(listOnScreenRef.current, slotId));
+      if (failure?.op === 'delete') {
+        void handleSlotDelete(slotId);
+        return;
+      }
       void persistSlot(slotId);
     },
-    [persistSlot],
+    [captureSession, handleSlotDelete, persistSlot],
   );
+
+  const errorsByDate = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const [iso, daySlots] of slotsByDate) {
+      let count = 0;
+      for (const s of daySlots) {
+        if (pending[s.slotId]?.error) count += 1;
+      }
+      if (count > 0) counts.set(iso, count);
+    }
+    return counts;
+  }, [slotsByDate, pending]);
 
   const weekTotal = useMemo(
     () =>
@@ -854,6 +1038,7 @@ export function EntryPage(): JSX.Element {
         sunday={week.sunday}
         selectedDate={week.selectedDate}
         slotsByDate={slotsByDate}
+        errorsByDate={errorsByDate}
         onSelect={week.setSelectedDate}
       />
 
