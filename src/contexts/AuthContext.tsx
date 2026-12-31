@@ -17,6 +17,7 @@ import {
   TOKEN_EXPIRY_BUFFER_MS,
   TOKEN_PROACTIVE_REFRESH_MS,
 } from '@/lib/constants';
+import { bindEntryDraftSession, resetEntryDraftStore } from '@/lib/entryDraftStore';
 import { fetchUserInfo } from '@/lib/sheetsApi';
 
 export type AuthStatus =
@@ -340,6 +341,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
         tokenExpiresAtRef.current = null;
         emailRef.current = null;
         clearStoredSession();
+        resetEntryDraftStore();
         setState({
           status: 'unauthorized',
           email,
@@ -352,6 +354,9 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
       const prevEmail = emailRef.current?.toLowerCase() ?? null;
       if (prevEmail !== email) {
         accountGenerationRef.current += 1;
+        resetEntryDraftStore({ userEmail: email });
+      } else {
+        bindEntryDraftSession({ userEmail: email });
       }
       tokenRef.current = token;
       tokenExpiresAtRef.current = expiresAt;
@@ -455,6 +460,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
     tokenExpiresAtRef.current = null;
     emailRef.current = null;
     clearStoredSession();
+    resetEntryDraftStore();
     setState({
       status: 'signed-out',
       email: null,
@@ -500,6 +506,9 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
           tokenRef.current = null;
           tokenExpiresAtRef.current = null;
           clearStoredSession();
+          if (!emailRef.current) {
+            resetEntryDraftStore();
+          }
           setState((prev) => {
             if (prev.status === 'signing-in') return prev;
             if (emailRef.current) {
@@ -543,6 +552,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
     let cancelled = false;
     const stored = readStoredSession();
     if (!stored) {
+      resetEntryDraftStore();
       setState({
         status: 'signed-out',
         email: null,
@@ -557,6 +567,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
     tokenRef.current = stored.token;
     tokenExpiresAtRef.current = stored.expiresAt;
     emailRef.current = normalizedEmail;
+    bindEntryDraftSession({ userEmail: normalizedEmail });
     setState({
       status: 'signed-in',
       email: normalizedEmail,

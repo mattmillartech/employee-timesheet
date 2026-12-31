@@ -73,9 +73,11 @@ vi.mock('sonner', () => ({
 import { DashboardPage } from '../DashboardPage';
 import { EntryPage } from '../EntryPage';
 import { SettingsPage } from '../SettingsPage';
+import { resetEntryDraftStore } from '@/lib/entryDraftStore';
 
 describe('DashboardPage, EntryPage, and SettingsPage recovery flows', () => {
   beforeEach(() => {
+    resetEntryDraftStore({ userEmail: 'alex@company.com' });
     mockReadEmployeeSlots.mockReset().mockResolvedValue([]);
     mockReadEmployeeSlotsBatch.mockReset().mockResolvedValue(new Map());
     mockCreateEmployeeTab.mockReset().mockResolvedValue(undefined);
@@ -103,6 +105,7 @@ describe('DashboardPage, EntryPage, and SettingsPage recovery flows', () => {
   });
 
   afterEach(() => {
+    resetEntryDraftStore();
     cleanup();
   });
 
