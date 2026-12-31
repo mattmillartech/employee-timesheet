@@ -25,6 +25,28 @@ export class SheetsApiError extends Error {
   }
 }
 
+export class AccountSwitchedError extends Error {
+  public constructor() {
+    super('Signed-in account changed before the request completed.');
+    this.name = 'AccountSwitchedError';
+  }
+}
+
+export function isAccountSwitchedError(err: unknown): err is AccountSwitchedError {
+  return err instanceof AccountSwitchedError;
+}
+
+/**
+ * Shared resilient fetch wrapper for Google Sheets & Drive REST calls.
+ *
+ * - Enforces an AbortController timeout on every attempt.
+ * - Retries idempotent read requests (GET/HEAD) on 429, 5xx, timeout, and
+ *   transient network errors with bounded exponential backoff, jitter, and
+ *   Retry-After header support.
+ * - Never retries non-idempotent writes (POST/PUT/PATCH/DELETE) by default.
+ * - Normalizes errors into `SheetsApiError` with plain-language messages while
+ *   preserving the numeric HTTP `status` and raw `upstream` payload.
+ */
 export async function resilientFetch<T>(
   url: string,
   token: string,

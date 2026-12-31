@@ -17,10 +17,15 @@ import {
 import type { AppSettings, DisplayMode, Employee, GoogleUserInfo, RawRow, Slot, SlotType } from '@/types';
 import { dayAbbrev, parseISODate, toISODate } from './dateUtils';
 import { calculateHours, isValidHHMM, normalizeStoredTime } from './timeUtils';
-import { resilientFetch, SheetsApiError } from './resilientFetch';
+import {
+  AccountSwitchedError,
+  isAccountSwitchedError,
+  resilientFetch,
+  SheetsApiError,
+} from './resilientFetch';
 import { asSheetText, encodeRange, TAB_NAME_RE } from '../../shared/sheetsSchema.mjs';
 
-export { SheetsApiError };
+export { AccountSwitchedError, isAccountSwitchedError, SheetsApiError };
 
 export type ReadOptions = {
   bypassCache?: boolean;
