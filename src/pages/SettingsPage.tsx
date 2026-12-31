@@ -1,9 +1,9 @@
-import { useState, type JSX } from 'react';
+import { useEffect, useRef, useState, type JSX } from 'react';
 import { toast } from 'sonner';
 import { FileSpreadsheet, ExternalLink, Plus } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
 import { useSheet } from '@/contexts/SheetContext';
-import { useSheetRunner } from '@/hooks/useSheetData';
+import { isAccountSwitchedError, useSheetRunner } from '@/hooks/useSheetData';
 import { AddEmployeeModal } from '@/components/ui/AddEmployeeModal';
 import { EditEmployeeModal } from '@/components/ui/EditEmployeeModal';
 import { SettingsPanel } from '@/components/ui/SettingsPanel';
@@ -45,6 +45,13 @@ export function SettingsPage(): JSX.Element {
   const run = useSheetRunner();
 
   const [sheetIdDraft, setSheetIdDraft] = useState(sheetId);
+  const prevSheetIdRef = useRef(sheetId);
+  useEffect(() => {
+    if (prevSheetIdRef.current !== sheetId) {
+      prevSheetIdRef.current = sheetId;
+      setSheetIdDraft(sheetId);
+    }
+  }, [sheetId]);
   const [savingTz, setSavingTz] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
@@ -56,6 +63,7 @@ export function SettingsPage(): JSX.Element {
     try {
       await run((t) => initOrRebuildDashboardTab(sheetId, activeList, t));
     } catch (err) {
+      if (isAccountSwitchedError(err)) return;
       toast.warning(
         `Dashboard sync failed (employees saved): ${err instanceof Error ? err.message : String(err)}`,
       );
@@ -148,6 +156,7 @@ export function SettingsPage(): JSX.Element {
       await run((t) => initOrRebuildDashboardTab(sheetId, employees.filter((e) => e.active), t));
       toast.success('Dashboard tab initialized in the Google Sheet.');
     } catch (err) {
+      if (isAccountSwitchedError(err)) return;
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setDashboardBusy(false);
@@ -166,6 +175,7 @@ export function SettingsPage(): JSX.Element {
       setSheetIdDraft(newId);
       toast.success('New sheet created and now active.');
     } catch (err) {
+      if (isAccountSwitchedError(err)) return;
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setCreatingSheet(false);

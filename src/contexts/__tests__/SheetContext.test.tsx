@@ -14,11 +14,14 @@ vi.mock('@/contexts/AuthContext', () => ({
   useAuth: () => ({
     status: 'signed-in' as const,
     email: 'user@example.com',
+    accountGeneration: 1,
+    getAccountGeneration: () => 1,
     getToken: vi.fn().mockResolvedValue('test-token'),
   }),
 }));
 
 vi.mock('@/hooks/useSheetData', () => ({
+  isAccountSwitchedError: () => false,
   useSheetRunner: () => mockRun,
 }));
 

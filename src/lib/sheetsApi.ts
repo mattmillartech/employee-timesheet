@@ -17,9 +17,14 @@ import {
 import type { AppSettings, DisplayMode, Employee, GoogleUserInfo, RawRow, Slot, SlotType } from '@/types';
 import { dayAbbrev, parseISODate, toISODate } from './dateUtils';
 import { calculateHours, isValidHHMM, normalizeStoredTime } from './timeUtils';
-import { resilientFetch, SheetsApiError } from './resilientFetch';
+import {
+  AccountSwitchedError,
+  isAccountSwitchedError,
+  resilientFetch,
+  SheetsApiError,
+} from './resilientFetch';
 
-export { SheetsApiError };
+export { AccountSwitchedError, isAccountSwitchedError, SheetsApiError };
 
 export type ReadOptions = {
   bypassCache?: boolean;
