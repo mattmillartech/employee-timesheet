@@ -1,4 +1,4 @@
-import { useRef, type JSX } from 'react';
+import { useId, useRef, type JSX } from 'react';
 import { X } from 'lucide-react';
 import clsx from 'clsx';
 import { TimeInput } from './TimeInput';
@@ -47,6 +47,7 @@ export function SlotRow({
   const zeroDuration = complete && isZeroDurationSlot(slot.start, slot.end);
   const hours = complete ? calculateHours(slot.start, slot.end, slot.slotType) : slot.hours;
 
+  const errorId = useId();
   const endRef = useRef<HTMLInputElement | null>(null);
   const assignEndRef = (el: HTMLInputElement | null): void => {
     endRef.current = el;
@@ -56,8 +57,14 @@ export function SlotRow({
   return (
     <div
       className={clsx(
-        'py-2 px-2.5 sm:px-3 rounded-md border transition-colors',
-        isBreak ? 'bg-surface-2 border-border/60' : 'bg-surface border-border',
+        'flex flex-col gap-1.5 py-2 px-2.5 sm:px-3 rounded-md border transition-colors',
+        error
+          ? isBreak
+            ? 'bg-surface-2 border-danger/60'
+            : 'bg-surface border-danger/60'
+          : isBreak
+            ? 'bg-surface-2 border-border/60'
+            : 'bg-surface border-border',
       )}
     >
       <div className="flex flex-wrap sm:flex-nowrap items-center gap-x-2 gap-y-2 sm:gap-3">
@@ -138,8 +145,8 @@ export function SlotRow({
             <button
               type="button"
               onClick={onRetry}
-              className="text-xs text-danger underline-offset-2 hover:underline"
-              title={error}
+              aria-describedby={errorId}
+              className="text-xs font-medium text-danger underline-offset-2 hover:underline"
             >
               Retry
             </button>
@@ -156,10 +163,15 @@ export function SlotRow({
       </div>
 
       {zeroDuration ? (
-        <p role="status" className="mt-1.5 text-xs text-accent">
+        <p role="status" className="text-xs text-accent">
           {slot.rowIndex === undefined
             ? '0.00h — zero-hour slots do not save. Adjust start or end time.'
             : '0.00h — start and end times are identical.'}
+        </p>
+      ) : null}
+      {error ? (
+        <p id={errorId} role="alert" className="text-xs text-danger break-words">
+          {error}
         </p>
       ) : null}
     </div>
