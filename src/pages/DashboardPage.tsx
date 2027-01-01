@@ -129,7 +129,7 @@ export function DashboardPage(): JSX.Element {
 
   if (status === 'loading') {
     return (
-      <section className="p-6">
+      <section>
         <p className="text-muted">Loading sheet data…</p>
       </section>
     );
@@ -137,7 +137,7 @@ export function DashboardPage(): JSX.Element {
 
   if (status === 'error') {
     return (
-      <section className="p-6">
+      <section>
         <div className="rounded-md border border-danger/40 bg-danger/10 p-4 text-sm">
           <p className="font-medium text-danger">Couldn't load sheet</p>
           <p className="mt-1 text-fg/80">{error}</p>
@@ -147,7 +147,7 @@ export function DashboardPage(): JSX.Element {
   }
 
   return (
-    <section className="p-6 space-y-4">
+    <section className="space-y-4">
       <header className="flex flex-wrap items-start gap-3 justify-between">
         <div>
           <h2 className="text-xl font-semibold">Dashboard</h2>
