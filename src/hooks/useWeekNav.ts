@@ -6,6 +6,8 @@ export type WeekNav = {
   weekDaysISO: string[];
   selectedDate: string;
   setSelectedDate: (iso: string) => void;
+  gotoDate: (iso: string) => void;
+  stepDay: (delta: number) => void;
   gotoPrevWeek: () => void;
   gotoNextWeek: () => void;
   gotoThisWeek: () => void;
@@ -41,6 +43,24 @@ export function useWeekNav(timezone: string, initialISO?: string): WeekNav {
     setSelectedDate(toISODate(initialDate));
   }, [initialDate]);
 
+  const gotoDate = useCallback((iso: string): void => {
+    const d = parseISODate(iso);
+    if (!d) return;
+    setAnchor(d);
+    setSelectedDate(toISODate(d));
+  }, []);
+
+  const stepDay = useCallback(
+    (delta: number): void => {
+      const parsed = parseISODate(selectedDate);
+      if (!parsed) return;
+      const d = addDays(parsed, delta);
+      setAnchor(d);
+      setSelectedDate(toISODate(d));
+    },
+    [selectedDate],
+  );
+
   const shiftWeek = useCallback((deltaDays: number): void => {
     setAnchor((prev) => addDays(prev, deltaDays));
     setSelectedDate((prev) => {
@@ -68,10 +88,12 @@ export function useWeekNav(timezone: string, initialISO?: string): WeekNav {
       weekDaysISO,
       selectedDate,
       setSelectedDate,
+      gotoDate,
+      stepDay,
       gotoPrevWeek,
       gotoNextWeek,
       gotoThisWeek,
     }),
-    [sunday, weekDaysISO, selectedDate, gotoPrevWeek, gotoNextWeek, gotoThisWeek],
+    [sunday, weekDaysISO, selectedDate, gotoDate, stepDay, gotoPrevWeek, gotoNextWeek, gotoThisWeek],
   );
 }

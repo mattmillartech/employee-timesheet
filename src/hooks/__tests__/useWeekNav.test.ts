@@ -27,6 +27,60 @@ describe('useWeekNav', () => {
     expect(result.current).toBe(secondRef);
   });
 
+  it('shifts by 7 days on gotoPrevWeek and gotoNextWeek', () => {
+    const { result } = renderHook(() => useWeekNav('America/Los_Angeles', '2026-12-23'));
+    expect(result.current.selectedDate).toBe('2026-12-23');
+    expect(result.current.weekDaysISO[0]).toBe('2026-12-20');
+
+    act(() => {
+      result.current.gotoPrevWeek();
+    });
+    expect(result.current.selectedDate).toBe('2026-12-16');
+    expect(result.current.weekDaysISO[0]).toBe('2026-12-13');
+
+    act(() => {
+      result.current.gotoNextWeek();
+    });
+    expect(result.current.selectedDate).toBe('2026-12-23');
+    expect(result.current.weekDaysISO[0]).toBe('2026-12-20');
+  });
+
+  it('steps single days across week boundaries from Sunday to previous Saturday and Saturday to next Sunday', () => {
+    // 2026-12-20 is Sunday
+    const { result } = renderHook(() => useWeekNav('America/Los_Angeles', '2026-12-20'));
+    expect(result.current.weekDaysISO[0]).toBe('2026-12-20');
+    expect(result.current.weekDaysISO[6]).toBe('2026-12-26');
+
+    // Sunday -> previous Saturday (2026-12-19)
+    act(() => {
+      result.current.stepDay(-1);
+    });
+    expect(result.current.selectedDate).toBe('2026-12-19');
+    expect(result.current.weekDaysISO[0]).toBe('2026-12-13');
+    expect(result.current.weekDaysISO[6]).toBe('2026-12-19');
+
+    // Saturday -> next Sunday (2026-12-20)
+    act(() => {
+      result.current.stepDay(1);
+    });
+    expect(result.current.selectedDate).toBe('2026-12-20');
+    expect(result.current.weekDaysISO[0]).toBe('2026-12-20');
+    expect(result.current.weekDaysISO[6]).toBe('2026-12-26');
+
+    // Jump to Saturday (2026-12-26) via gotoDate, then step +1 to next Sunday (2026-12-27)
+    act(() => {
+      result.current.gotoDate('2026-12-26');
+    });
+    expect(result.current.selectedDate).toBe('2026-12-26');
+
+    act(() => {
+      result.current.stepDay(1);
+    });
+    expect(result.current.selectedDate).toBe('2026-12-27');
+    expect(result.current.weekDaysISO[0]).toBe('2026-12-27');
+    expect(result.current.weekDaysISO[6]).toBe('2027-01-02');
+  });
+
   it('shifts weeks across month boundaries with gotoPrevWeek and gotoNextWeek', () => {
     const { result } = renderHook(() => useWeekNav('America/Los_Angeles', '2026-03-04'));
 
