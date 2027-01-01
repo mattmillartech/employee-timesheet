@@ -5,6 +5,7 @@ import * as sharedSchema from '../shared/sheetsSchema.mjs';
 import * as sharedTime from '../shared/timeUtils.mjs';
 import * as webFetch from '@/lib/resilientFetch';
 import * as webConstants from '@/lib/constants';
+import * as webSlugify from '@/lib/slugify';
 import * as webTime from '@/lib/timeUtils';
 import { slotToRowDerived } from '@/lib/sheetsApi';
 
@@ -22,12 +23,15 @@ describe('shared ESM primitives (frontend integration)', () => {
     assert.equal(webConstants.CONFIG_COLUMNS, sharedSchema.CONFIG_COLUMNS);
     assert.equal(webConstants.DAY_ABBREVIATIONS, sharedSchema.DAY_ABBREVIATIONS);
     assert.equal(webConstants.TAB_NAME_RE, sharedSchema.TAB_NAME_RE);
+    assert.equal(webSlugify.TAB_NAME_RE, sharedSchema.TAB_NAME_RE);
 
     assert.equal(webTime.HHMM_RE, sharedTime.HHMM_RE);
     assert.equal(webTime.normalizeStoredTime, sharedTime.normalizeStoredTime);
 
     assert.equal(webFetch.parseRetryAfterMs, sharedFetch.parseRetryAfterMs);
     assert.equal(webFetch.formatFriendlyErrorMessage, sharedFetch.formatFriendlyErrorMessage);
+    assert.equal(webFetch.isAbortError, sharedFetch.isAbortError);
+    assert.equal(webFetch.formatRetryStatus, sharedFetch.formatRetryStatus);
     assert.equal(webFetch.DEFAULT_TIMEOUT_MS, sharedFetch.DEFAULT_TIMEOUT_MS);
     assert.equal(webFetch.DEFAULT_MAX_RETRIES, sharedFetch.DEFAULT_MAX_RETRIES);
   });
@@ -112,5 +116,83 @@ describe('shared ESM primitives (frontend integration)', () => {
         return true;
       },
     );
+  });
+
+  it('formatRetryStatus formats all retry reasons and isAbortError identifies AbortError instances', () => {
+    assert.equal(
+      webFetch.formatRetryStatus({ attempt: 2, maxAttempts: 4, delayMs: 2500, reason: 'rate-limit', status: 429 }),
+      'Google Sheets is busy — retrying (attempt 2 of 4) in 3s…',
+    );
+    assert.equal(
+      webFetch.formatRetryStatus({ attempt: 3, maxAttempts: 4, delayMs: 100, reason: 'server-error', status: 503 }, 'Google Drive'),
+      'Google Drive is temporarily unavailable — retrying (attempt 3 of 4) in 1s…',
+    );
+    assert.equal(
+      webFetch.formatRetryStatus({ attempt: 2, maxAttempts: 4, delayMs: 1000, reason: 'timeout' }),
+      'Request to Google Sheets timed out — retrying (attempt 2 of 4) in 1s…',
+    );
+    assert.equal(
+      webFetch.formatRetryStatus({ attempt: 4, maxAttempts: 4, delayMs: 4000, reason: 'network' }),
+      'Connection to Google Sheets was interrupted — retrying (attempt 4 of 4) in 4s…',
+    );
+
+    const err = new Error('aborted');
+    err.name = 'AbortError';
+    assert.equal(webFetch.isAbortError(err), true);
+    assert.equal(webFetch.isAbortError(new DOMException('aborted', 'AbortError')), true);
+    assert.equal(webFetch.isAbortError(new Error('other')), false);
+    assert.equal(webFetch.isAbortError(null), false);
+  });
+
+  it('does not fire onRetry when retry sleep budget is exhausted or signal is already aborted', async () => {
+    const events: webFetch.RetryInfo[] = [];
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ error: { message: 'Quota' } }), {
+        status: 429,
+        headers: { 'content-type': 'application/json', 'retry-after': '10' },
+      })) as typeof fetch;
+
+    await assert.rejects(
+      () =>
+        webFetch.resilientFetch(
+          'https://sheets.googleapis.com/v4/spreadsheets/s1',
+          'tok',
+          undefined,
+          {
+            maxRetries: 3,
+            maxDelayMs: 10_000,
+            maxTotalRetryMs: 1_000,
+            sleep: async () => undefined,
+            onRetry: (info) => events.push(info),
+          },
+        ),
+      (err: unknown) => err instanceof webFetch.SheetsApiError && err.status === 429,
+    );
+    assert.equal(events.length, 0);
+
+    const controller = new AbortController();
+    globalThis.fetch = (async () => {
+      controller.abort();
+      return new Response(JSON.stringify({ error: { message: 'Unavailable' } }), {
+        status: 503,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    await assert.rejects(
+      () =>
+        webFetch.resilientFetch(
+          'https://sheets.googleapis.com/v4/spreadsheets/s1',
+          'tok',
+          { signal: controller.signal },
+          {
+            maxRetries: 3,
+            sleep: async () => undefined,
+            onRetry: (info) => events.push(info),
+          },
+        ),
+      (err: unknown) => webFetch.isAbortError(err),
+    );
+    assert.equal(events.length, 0);
   });
 });

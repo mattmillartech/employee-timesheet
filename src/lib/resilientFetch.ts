@@ -10,8 +10,12 @@ export {
   DEFAULT_MAX_TOTAL_RETRY_MS,
   DEFAULT_TIMEOUT_MS,
   formatFriendlyErrorMessage,
+  formatRetryStatus,
+  isAbortError,
   parseRetryAfterMs,
   type ResilientFetchOptions,
+  type RetryInfo,
+  type RetryReason,
 } from '../../shared/resilientFetch.mjs';
 
 export class SheetsApiError extends Error {

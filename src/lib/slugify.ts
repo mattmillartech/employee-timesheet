@@ -1,3 +1,5 @@
+export { TAB_NAME_RE } from '../../shared/sheetsSchema.mjs';
+
 /**
  * Convert a display name to a tabName slug for the Google Sheet.
  *   "Jane Smith"  → "jane-smith"

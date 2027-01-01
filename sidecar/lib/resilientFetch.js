@@ -7,6 +7,8 @@ export {
   DEFAULT_MAX_TOTAL_RETRY_MS,
   DEFAULT_TIMEOUT_MS,
   formatFriendlyErrorMessage,
+  formatRetryStatus,
+  isAbortError,
   parseRetryAfterMs,
 } from '../../shared/resilientFetch.mjs';
 

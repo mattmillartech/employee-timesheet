@@ -17,6 +17,8 @@ describe('shared ESM primitives (sidecar integration)', () => {
   it('re-exports shared resilientFetch helpers from sidecar/lib/resilientFetch.js', () => {
     assert.equal(sidecarFetch.parseRetryAfterMs, sharedFetch.parseRetryAfterMs);
     assert.equal(sidecarFetch.formatFriendlyErrorMessage, sharedFetch.formatFriendlyErrorMessage);
+    assert.equal(sidecarFetch.isAbortError, sharedFetch.isAbortError);
+    assert.equal(sidecarFetch.formatRetryStatus, sharedFetch.formatRetryStatus);
     assert.equal(sidecarFetch.DEFAULT_TIMEOUT_MS, sharedFetch.DEFAULT_TIMEOUT_MS);
     assert.equal(sidecarFetch.DEFAULT_MAX_RETRIES, sharedFetch.DEFAULT_MAX_RETRIES);
     assert.equal(sidecarFetch.DEFAULT_BASE_DELAY_MS, sharedFetch.DEFAULT_BASE_DELAY_MS);
@@ -107,5 +109,68 @@ describe('shared ESM primitives (sidecar integration)', () => {
     );
     assert.equal(appendedValues[0][3], sharedSchema.asSheetText('08:00'));
     assert.equal(appendedValues[0][4], sharedSchema.asSheetText('16:00'));
+  });
+
+  it('sidecar resilientFetch supports abortable backoff sleep, onRetry, and SheetsError on exhaustion', async () => {
+    const controller = new AbortController();
+    let attempts = 0;
+
+    globalThis.fetch = async () => {
+      attempts += 1;
+      return new Response(JSON.stringify({ error: { message: 'Rate limited' } }), {
+        status: 429,
+        headers: { 'content-type': 'application/json', 'retry-after': '10' },
+      });
+    };
+
+    const startedAt = Date.now();
+    await assert.rejects(
+      () =>
+        sidecarFetch.resilientFetch(
+          'https://sheets.googleapis.com/v4/spreadsheets/s1',
+          'tok',
+          { signal: controller.signal },
+          {
+            maxRetries: 3,
+            maxDelayMs: 10_000,
+            maxTotalRetryMs: 15_000,
+            onRetry: (info) => {
+              assert.equal(info.reason, 'rate-limit');
+              assert.equal(info.status, 429);
+              setTimeout(() => controller.abort(), 10);
+            },
+          },
+        ),
+      (err) => sidecarFetch.isAbortError(err),
+    );
+    assert.equal(attempts, 1);
+    assert.ok(Date.now() - startedAt < 1000);
+
+    const retryEvents = [];
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ error: { message: 'Unavailable' } }), {
+        status: 503,
+        headers: { 'content-type': 'application/json' },
+      });
+
+    await assert.rejects(
+      () =>
+        sidecarFetch.resilientFetch(
+          'https://sheets.googleapis.com/v4/spreadsheets/s1',
+          'tok',
+          undefined,
+          {
+            maxRetries: 1,
+            baseDelayMs: 100,
+            random: () => 0.5,
+            sleep: async () => undefined,
+            onRetry: (info) => retryEvents.push(info),
+          },
+        ),
+      (err) => err instanceof sidecarFetch.SheetsError && err.status === 503,
+    );
+    assert.deepEqual(retryEvents, [
+      { attempt: 2, maxAttempts: 2, delayMs: 75, reason: 'server-error', status: 503 },
+    ]);
   });
 });

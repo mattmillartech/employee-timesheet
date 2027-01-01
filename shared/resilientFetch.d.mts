@@ -10,6 +10,21 @@ export type ResilientFetchErrorConstructor = new (
   upstream?: unknown,
 ) => Error;
 
+export type RetryReason = 'rate-limit' | 'server-error' | 'timeout' | 'network';
+
+export type RetryInfo = {
+  /** 1-based next attempt number (e.g. 2 means retrying for attempt 2 of maxAttempts). */
+  attempt: number;
+  /** Total attempts including the initial attempt (`maxRetries + 1`). */
+  maxAttempts: number;
+  /** Backoff delay in milliseconds before the next attempt starts. */
+  delayMs: number;
+  /** Category of failure that triggered the retry. */
+  reason: RetryReason;
+  /** HTTP status code when triggered by an HTTP response (e.g. 429, 503). */
+  status?: number;
+};
+
 export type ResilientFetchOptions = {
   /** Human-readable API name for plain-language error messages. */
   serviceName?: string;
@@ -33,8 +48,10 @@ export type ResilientFetchOptions = {
    * falls back to raw text). Use 'text' to return the raw response body.
    */
   responseType?: 'json' | 'text';
+  /** Optional callback invoked before each backoff sleep when a retry is scheduled. */
+  onRetry?: (info: RetryInfo) => void;
   /** Optional custom sleep function (primarily for deterministic unit tests). */
-  sleep?: (ms: number) => Promise<void>;
+  sleep?: (ms: number, signal?: AbortSignal | null) => Promise<void>;
   /** Optional random source in [0, 1) (primarily for deterministic unit tests). */
   random?: () => number;
   /** Error class instantiated for HTTP, timeout, and network failures. */
@@ -46,6 +63,10 @@ export declare const DEFAULT_MAX_RETRIES: number;
 export declare const DEFAULT_BASE_DELAY_MS: number;
 export declare const DEFAULT_MAX_DELAY_MS: number;
 export declare const DEFAULT_MAX_TOTAL_RETRY_MS: number;
+
+export declare function isAbortError(err: unknown): boolean;
+
+export declare function formatRetryStatus(info: RetryInfo, serviceName?: string): string;
 
 export declare function parseRetryAfterMs(headerValue: string | null, nowMs?: number): number | null;
 

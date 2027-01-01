@@ -7,22 +7,66 @@ export class ResilientFetchError extends Error {
   }
 }
 
+// Measured limits:
+// - 15s per attempt: cold Google Sheets/Drive reads on large spreadsheets routinely take 3-8s,
+//   so 15s avoids cutting off healthy slow reads while bounding hung sockets.
 export const DEFAULT_TIMEOUT_MS = 15_000;
+// - 3 retries (4 total attempts): covers transient 429/5xx bursts without multiplying quota usage.
 export const DEFAULT_MAX_RETRIES = 3;
 export const DEFAULT_BASE_DELAY_MS = 500;
 export const DEFAULT_MAX_DELAY_MS = 8_000;
+// - 15s cumulative sleep budget: bounds total backoff wait (including Retry-After headers) across
+//   retries so a failing read does not stall the UI indefinitely.
 export const DEFAULT_MAX_TOTAL_RETRY_MS = 15_000;
 
-function defaultSleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function createAbortError(signal) {
+  if (signal?.reason instanceof Error) return signal.reason;
+  const err = new Error('The operation was aborted.');
+  err.name = 'AbortError';
+  return err;
+}
+
+function defaultSleep(ms, signal) {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError(signal));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function isRetryableStatus(status) {
   return status === 429 || (status >= 500 && status <= 599);
 }
 
-function isAbortError(err) {
-  return Boolean(err && typeof err === 'object' && 'name' in err && err.name === 'AbortError');
+export function isAbortError(err) {
+  return (
+    (typeof DOMException !== 'undefined' &&
+      err instanceof DOMException &&
+      err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError')
+  );
+}
+
+export function formatRetryStatus(info, serviceName = 'Google Sheets') {
+  const waitSec = Math.max(1, Math.ceil(info.delayMs / 1000));
+  const prefix =
+    info.reason === 'rate-limit'
+      ? `${serviceName} is busy`
+      : info.reason === 'server-error'
+        ? `${serviceName} is temporarily unavailable`
+        : info.reason === 'timeout'
+          ? `Request to ${serviceName} timed out`
+          : `Connection to ${serviceName} was interrupted`;
+  return `${prefix} — retrying (attempt ${info.attempt} of ${info.maxAttempts}) in ${waitSec}s…`;
 }
 
 export function parseRetryAfterMs(headerValue, nowMs = Date.now()) {
@@ -137,9 +181,11 @@ export async function resilientFetch(url, token, init = undefined, options = und
   const maxDelayMs = options?.maxDelayMs ?? DEFAULT_MAX_DELAY_MS;
   const maxTotalRetryMs = options?.maxTotalRetryMs ?? DEFAULT_MAX_TOTAL_RETRY_MS;
   const responseType = options?.responseType ?? 'json';
+  const onRetry = options?.onRetry;
   const sleep = options?.sleep ?? defaultSleep;
   const random = options?.random ?? Math.random;
   const ErrorClass = options?.ErrorClass ?? ResilientFetchError;
+  const maxAttempts = maxRetries + 1;
 
   const method = String(init?.method ?? 'GET').toUpperCase();
   const canRetry = options?.retryable ?? (method === 'GET' || method === 'HEAD');
@@ -178,13 +224,23 @@ export async function resilientFetch(url, token, init = undefined, options = und
 
       const status = response.status;
       if (canRetry && isRetryableStatus(status) && attempt < maxRetries) {
+        if (init?.signal?.aborted) {
+          throw createAbortError(init.signal);
+        }
         const retryAfterMs = parseRetryAfterMs(response.headers?.get?.('retry-after') ?? null);
         const delayMs = computeBackoffDelayMs(attempt, retryAfterMs, baseDelayMs, maxDelayMs, random);
         const remainingBudget = maxTotalRetryMs - elapsedRetryMs;
         if (remainingBudget > 0 && delayMs <= remainingBudget) {
           elapsedRetryMs += delayMs;
           attemptSignal.cleanup();
-          await sleep(delayMs);
+          onRetry?.({
+            attempt: attempt + 2,
+            maxAttempts,
+            delayMs,
+            reason: status === 429 ? 'rate-limit' : 'server-error',
+            status,
+          });
+          await sleep(delayMs, init?.signal);
           continue;
         }
       }
@@ -210,12 +266,21 @@ export async function resilientFetch(url, token, init = undefined, options = und
       const status = isTimeout ? 504 : 503;
 
       if (canRetry && attempt < maxRetries) {
+        if (init?.signal?.aborted) {
+          throw createAbortError(init.signal);
+        }
         const delayMs = computeBackoffDelayMs(attempt, null, baseDelayMs, maxDelayMs, random);
         const remainingBudget = maxTotalRetryMs - elapsedRetryMs;
         if (remainingBudget > 0 && delayMs <= remainingBudget) {
           elapsedRetryMs += delayMs;
           attemptSignal.cleanup();
-          await sleep(delayMs);
+          onRetry?.({
+            attempt: attempt + 2,
+            maxAttempts,
+            delayMs,
+            reason: kind,
+          });
+          await sleep(delayMs, init?.signal);
           continue;
         }
       }
