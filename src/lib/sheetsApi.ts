@@ -127,6 +127,20 @@ function encodeRange(tab: string, range: string): string {
   return encodeURIComponent(`${tab}!${range}`);
 }
 
+/**
+ * Scan column A starting after the header row (index 1) and return the
+ * 1-based sheet row index of the first matching key, or `null` if absent.
+ */
+function findRowIndexByKey(rows: readonly RawRow[], key: string): number | null {
+  for (let i = 1; i < rows.length; i++) {
+    const row = rows[i];
+    if (row && row[0] === key) {
+      return i + 1;
+    }
+  }
+  return null;
+}
+
 // ============================================================
 // Public API — matches the spec's 8 functions + helpers.
 // ============================================================
@@ -373,17 +387,18 @@ export async function getEmployees(
   }
 
   const values = await readTab(sheetId, CONFIG_TAB_NAME, token, CONFIG_RANGE);
-  if (values.length <= 1) {
-    setInCache(key, []);
-    return [];
-  }
-  const rows = values.slice(1);
-  const list = rows
+  const list = parseEmployeesFromRows(values);
+  setInCache(key, list);
+  return list;
+}
+
+function parseEmployeesFromRows(values: readonly RawRow[]): Employee[] {
+  if (values.length <= 1) return [];
+  return values
+    .slice(1)
     .map((row) => rowToEmployee(row))
     .filter((e): e is Employee => e !== null)
     .sort((a, b) => a.sortOrder - b.sortOrder);
-  setInCache(key, list);
-  return list;
 }
 
 function rowToEmployee(row: RawRow): Employee | null {
@@ -455,14 +470,7 @@ export async function updateEmployee(
   token: string,
 ): Promise<void> {
   const rows = await readTab(sheetId, CONFIG_TAB_NAME, token, CONFIG_RANGE);
-  let rowIndex: number | null = null;
-  for (let i = 1; i < rows.length; i++) {
-    const row = rows[i];
-    if (row && row[0] === employee.tabName) {
-      rowIndex = i + 1;
-      break;
-    }
-  }
+  const rowIndex = findRowIndexByKey(rows, employee.tabName);
   if (rowIndex === null) {
     throw new SheetsApiError(404, `Employee not found in _Config: ${employee.tabName}`);
   }
@@ -493,25 +501,27 @@ async function renameSheetTab(
   newTitle: string,
   token: string,
 ): Promise<void> {
-  const props = await listSheetProperties(sheetId, token);
-  const sheet = props.sheets?.find((s) => s.properties?.title === oldTitle);
-  const numericSheetId = sheet?.properties?.sheetId;
-  if (numericSheetId === undefined) {
-    throw new SheetsApiError(404, `Tab not found for rename: ${oldTitle}`);
-  }
-  await sheetsFetch(`${SHEETS_API_BASE}/${sheetId}:batchUpdate`, token, {
-    method: 'POST',
-    body: JSON.stringify({
-      requests: [
-        {
-          updateSheetProperties: {
-            properties: { sheetId: numericSheetId, title: newTitle },
-            fields: 'title',
+  const numericSheetId = await getNumericSheetId(sheetId, oldTitle, token);
+  try {
+    await sheetsFetch(`${SHEETS_API_BASE}/${sheetId}:batchUpdate`, token, {
+      method: 'POST',
+      body: JSON.stringify({
+        requests: [
+          {
+            updateSheetProperties: {
+              properties: { sheetId: numericSheetId, title: newTitle },
+              fields: 'title',
+            },
           },
-        },
-      ],
-    }),
-  });
+        ],
+      }),
+    });
+  } catch (err) {
+    if (err instanceof SheetsApiError && (err.status === 400 || err.status === 404)) {
+      invalidateSheetIdCache(sheetId);
+    }
+    throw err;
+  }
   invalidateSheetIdCache(sheetId);
 }
 
@@ -552,10 +562,7 @@ export async function renameEmployee(
 
   // Read _Config once for both employee list and row index (saves a read request).
   const configRows = await readTab(sheetId, CONFIG_TAB_NAME, token, CONFIG_RANGE);
-  const currentEmployees: Employee[] = (configRows.length > 1 ? configRows.slice(1) : [])
-    .map((row) => rowToEmployee(row))
-    .filter((e): e is Employee => e !== null)
-    .sort((a, b) => a.sortOrder - b.sortOrder);
+  const currentEmployees = parseEmployeesFromRows(configRows);
 
   const found = currentEmployees.find((e) => e.tabName === oldTabName);
   if (!found) {
@@ -592,14 +599,7 @@ export async function renameEmployee(
 
   // Use the configRows we already read to find the physical row index (1-based) for the update.
   // (No extra readTab.)
-  let rowIndex: number | null = null;
-  for (let i = 1; i < configRows.length; i++) {
-    const row = configRows[i];
-    if (row && row[0] === oldTabName) {
-      rowIndex = i + 1;
-      break;
-    }
-  }
+  const rowIndex = findRowIndexByKey(configRows, oldTabName);
   if (rowIndex === null) {
     throw new SheetsApiError(404, `Employee row not found in _Config during rename: ${oldTabName}`);
   }
@@ -675,19 +675,20 @@ export async function readEmployeeSlots(
   }
 
   const values = await readTab(sheetId, tabName, token, EMPLOYEE_RANGE);
-  if (values.length <= 1) {
-    setInCache(key, []);
-    return [];
-  }
+  const slots = parseSlotsFromRows(values);
+  setInCache(key, slots);
+  return slots;
+}
+
+function parseSlotsFromRows(values: readonly RawRow[]): Slot[] {
+  if (values.length <= 1) return [];
   const slots: Slot[] = [];
   for (let i = 1; i < values.length; i++) {
     const row = values[i];
     if (!row) continue;
-    const rowIndex = i + 1;
-    const parsed = rowToSlot(row, rowIndex);
+    const parsed = rowToSlot(row, i + 1);
     if (parsed) slots.push(parsed);
   }
-  setInCache(key, slots);
   return slots;
 }
 
@@ -750,18 +751,7 @@ export async function readEmployeeSlotsBatch(
   for (const { range, values } of batchResults) {
     const tab = extractTabFromRange(range);
     if (!tab || !missing.includes(tab)) continue;
-    if (values.length <= 1) {
-      result.set(tab, []);
-      setInCache(cacheKey('slots', sheetId, tab), []);
-      continue;
-    }
-    const slots: Slot[] = [];
-    for (let i = 1; i < values.length; i++) {
-      const row = values[i];
-      if (!row) continue;
-      const parsed = rowToSlot(row, i + 1);
-      if (parsed) slots.push(parsed);
-    }
+    const slots = parseSlotsFromRows(values);
     result.set(tab, slots);
     setInCache(cacheKey('slots', sheetId, tab), slots);
   }
@@ -933,14 +923,7 @@ export async function writeAppSetting(
   token: string,
 ): Promise<void> {
   const rows = await readTab(sheetId, SETTINGS_TAB_NAME, token, SETTINGS_RANGE);
-  let rowIndex: number | null = null;
-  for (let i = 1; i < rows.length; i++) {
-    const row = rows[i];
-    if (row && row[0] === key) {
-      rowIndex = i + 1;
-      break;
-    }
-  }
+  const rowIndex = findRowIndexByKey(rows, key);
   if (rowIndex !== null) {
     await updateRow(
       sheetId,
@@ -979,6 +962,13 @@ async function listSheetProperties(
   return props;
 }
 
+function findSheetIdByTitle(
+  props: SpreadsheetProperties,
+  title: string,
+): number | undefined {
+  return props.sheets?.find((s) => s.properties?.title === title)?.properties?.sheetId;
+}
+
 async function getNumericSheetId(
   sheetId: string,
   tabName: string,
@@ -987,8 +977,7 @@ async function getNumericSheetId(
   const cached = sheetIdCache.get(sheetId)?.get(tabName);
   if (cached !== undefined) return cached;
   const props = await listSheetProperties(sheetId, token);
-  const refreshed = sheetIdCache.get(sheetId)?.get(tabName) ??
-    props.sheets?.find((s) => s.properties?.title === tabName)?.properties?.sheetId;
+  const refreshed = sheetIdCache.get(sheetId)?.get(tabName) ?? findSheetIdByTitle(props, tabName);
   if (refreshed === undefined) {
     throw new SheetsApiError(404, `Tab not found: ${tabName}`);
   }
@@ -1019,8 +1008,8 @@ export async function initOrRebuildDashboardTab(
   // --- Phase 1: ensure Dashboard (index 0, visible) and _AllSlots (hidden)
   //              exist and are cleared of any prior content / pivots.
   let props = await listSheetProperties(sheetId, token);
-  let dashboardSheetId = props.sheets?.find((s) => s.properties?.title === DASHBOARD_TAB_NAME)?.properties?.sheetId;
-  let allSlotsSheetId = props.sheets?.find((s) => s.properties?.title === ALL_SLOTS_TAB_NAME)?.properties?.sheetId;
+  let dashboardSheetId = findSheetIdByTitle(props, DASHBOARD_TAB_NAME);
+  let allSlotsSheetId = findSheetIdByTitle(props, ALL_SLOTS_TAB_NAME);
 
   const phase1: unknown[] = [];
   if (dashboardSheetId === undefined) {
@@ -1090,8 +1079,8 @@ export async function initOrRebuildDashboardTab(
   // We need both IDs from here on out.
   if (dashboardSheetId === undefined || allSlotsSheetId === undefined) {
     props = await listSheetProperties(sheetId, token);
-    dashboardSheetId = props.sheets?.find((s) => s.properties?.title === DASHBOARD_TAB_NAME)?.properties?.sheetId;
-    allSlotsSheetId = props.sheets?.find((s) => s.properties?.title === ALL_SLOTS_TAB_NAME)?.properties?.sheetId;
+    dashboardSheetId = findSheetIdByTitle(props, DASHBOARD_TAB_NAME);
+    allSlotsSheetId = findSheetIdByTitle(props, ALL_SLOTS_TAB_NAME);
   }
   if (dashboardSheetId === undefined || allSlotsSheetId === undefined) {
     throw new SheetsApiError(500, 'Failed to resolve Dashboard / _AllSlots sheet IDs');
