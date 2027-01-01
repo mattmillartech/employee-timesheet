@@ -44,11 +44,11 @@ export function todayInTimezone(timezone: string): string {
  */
 export function nowInTimezone(timezone: string): Date {
   const iso = todayInTimezone(timezone);
-  const parts = iso.split('-').map(Number);
-  const y = parts[0] ?? 1970;
-  const m = parts[1] ?? 1;
-  const d = parts[2] ?? 1;
-  return new Date(y, m - 1, d);
+  const parsed = parseISODate(iso);
+  if (!parsed) {
+    throw new Error(`Invalid ISO date for timezone "${timezone}": "${iso}"`);
+  }
+  return parsed;
 }
 
 export function parseISODate(iso: string): Date | null {
