@@ -14,7 +14,7 @@ import {
   startOfYear,
   subDays,
 } from 'date-fns';
-import { DAY_ABBREVIATIONS } from './constants';
+import { DAY_ABBREVIATIONS, DEFAULT_TIMEZONE } from './constants';
 import type { RangeKind } from '@/types';
 
 const WEEK_STARTS_ON = 0 as const; // Sunday
@@ -23,17 +23,40 @@ export function toISODate(d: Date): string {
   return format(d, 'yyyy-MM-dd');
 }
 
+function formatDatePartsInTimezone(timezone: string, date: Date): Intl.DateTimeFormatPart[] {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: timezone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).formatToParts(date);
+  } catch {
+    try {
+      return new Intl.DateTimeFormat('en-CA', {
+        timeZone: DEFAULT_TIMEZONE,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).formatToParts(date);
+    } catch {
+      return new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'UTC',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).formatToParts(date);
+    }
+  }
+}
+
 /**
  * Returns "today" as a YYYY-MM-DD string in the given IANA timezone.
  * Uses Intl.DateTimeFormat so it's correct at DST boundaries.
+ * Falls back to DEFAULT_TIMEZONE if an invalid timezone string is supplied.
  */
 export function todayInTimezone(timezone: string): string {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: timezone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).formatToParts(new Date());
+  const parts = formatDatePartsInTimezone(timezone, new Date());
   const get = (t: string): string => parts.find((p) => p.type === t)?.value ?? '';
   return `${get('year')}-${get('month')}-${get('day')}`;
 }

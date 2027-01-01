@@ -1,12 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, type JSX } from 'react';
 import { toast } from 'sonner';
-import { ChevronLeft, ChevronRight, Calendar } from 'lucide-react';
-import { useSearchParams } from 'react-router';
+import { ChevronLeft, ChevronRight, Calendar, Plus, RefreshCw } from 'lucide-react';
+import { Link, useNavigate, useSearchParams } from 'react-router';
 import { useAuth } from '@/contexts/AuthContext';
 import { useSheet } from '@/contexts/SheetContext';
 import { useSheetRunner } from '@/hooks/useSheetData';
+import { useCreateEmployee } from '@/hooks/useCreateEmployee';
 import { useWeekNav } from '@/hooks/useWeekNav';
+import { AddEmployeeModal } from '@/components/ui/AddEmployeeModal';
 import { EmployeeDropdown } from '@/components/ui/EmployeeDropdown';
+import { SheetStateGate } from '@/components/ui/SheetStateGate';
 import { WeekStrip } from '@/components/entry/WeekStrip';
 import { DayPanel } from '@/components/entry/DayPanel';
 import {
@@ -18,7 +21,9 @@ import {
   SheetsApiError,
   slotToRowDerived,
   updateRow,
+  type RetryInfo,
 } from '@/lib/sheetsApi';
+import { formatRetryStatus } from '@/lib/resilientFetch';
 import {
   addDays,
   dayAbbrev,
@@ -88,13 +93,15 @@ export function EntryPage(): JSX.Element {
   const { email: authEmail } = useAuth();
   const {
     sheetId,
+    employees = [],
     activeEmployees,
     settings,
-    status,
     accountGeneration = 0,
     getAccountGeneration,
   } = useSheet();
   const run = useSheetRunner();
+  const navigate = useNavigate();
+  const createEmployee = useCreateEmployee();
   const [searchParams] = useSearchParams();
 
   const accountGenerationRef = useRef(accountGeneration);
@@ -109,7 +116,10 @@ export function EntryPage(): JSX.Element {
   const [slots, setSlots] = useState<Slot[]>([]);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [retryStatus, setRetryStatus] = useState<RetryInfo | null>(null);
   const [pending, setPending] = useState<PendingMap>({});
+  const [addOpen, setAddOpen] = useState(false);
+  const loadControllerRef = useRef<AbortController | null>(null);
 
   const requestedTab = (searchParams.get('employee') ?? '').trim();
   const requestedDate = (searchParams.get('date') ?? '').trim();
@@ -302,6 +312,9 @@ export function EntryPage(): JSX.Element {
   }, []);
 
   const reload = useCallback(async (): Promise<void> => {
+    loadControllerRef.current?.abort();
+    loadControllerRef.current = null;
+    setRetryStatus(null);
     if (!selectedTab || !sheetId) return;
     if (!activeEmployees.some((e) => e.tabName === selectedTab)) return;
     const forSheetId = sheetId;
@@ -318,17 +331,27 @@ export function EntryPage(): JSX.Element {
       readAccountGeneration() === forGeneration &&
       list === listOnScreenRef.current &&
       tabEpochRef.current === forEpoch;
+    const controller = new AbortController();
+    loadControllerRef.current = controller;
     setLoading(true);
     setLoadError(null);
     try {
       // In the queue, so the read comes after writes that are still waiting.
       await session.queue.enqueue(list, async () => {
-        if (!isCurrent()) return;
+        if (!isCurrent() || controller.signal.aborted) return;
         const fresh = await runForSession(session, expected, (t) =>
-          readEmployeeSlots(forSheetId, forTab, t, { bypassCache: true }),
+          readEmployeeSlots(forSheetId, forTab, t, {
+            bypassCache: true,
+            signal: controller.signal,
+            onRetry: (info) => {
+              if (isCurrent() && !controller.signal.aborted) {
+                setRetryStatus(info);
+              }
+            },
+          }),
         );
         // The user may have switched employees, accounts, or signed out mid-fetch — drop stale results.
-        if (!isCurrent()) return;
+        if (!isCurrent() || controller.signal.aborted) return;
         if (loadedTabRef.current !== forTab) {
           // Back at this employee: empty rows from the last visit are not worth keeping.
           updateSlots(session, expected, list, (prev) =>
@@ -344,10 +367,22 @@ export function EntryPage(): JSX.Element {
         }
       });
     } catch (err) {
-      if (err instanceof StaleEntrySessionError || isAccountSwitchedError(err)) return;
+      if (
+        controller.signal.aborted ||
+        err instanceof StaleEntrySessionError ||
+        isAccountSwitchedError(err)
+      ) {
+        return;
+      }
       if (isCurrent()) setLoadError(translateError(err, 'sheet'));
     } finally {
-      if (isCurrent()) setLoading(false);
+      if (loadControllerRef.current === controller) {
+        loadControllerRef.current = null;
+      }
+      if (isCurrent()) {
+        setLoading(false);
+        setRetryStatus(null);
+      }
     }
   }, [
     activeEmployees,
@@ -366,6 +401,8 @@ export function EntryPage(): JSX.Element {
   useEffect(() => {
     if (prevAccountGenerationRef.current === accountGeneration) return;
     prevAccountGenerationRef.current = accountGeneration;
+    loadControllerRef.current?.abort();
+    loadControllerRef.current = null;
     tabEpochRef.current += 1;
     loadedTabRef.current = '';
     smartDefaultAppliedRef.current = '';
@@ -374,24 +411,43 @@ export function EntryPage(): JSX.Element {
     setSlots([]);
     setPending({});
     setLoadError(null);
+    setRetryStatus(null);
     setLoading(false);
   }, [accountGeneration]);
 
-  // When the employee, sheet, or account changes, wipe any slot state left over
-  // from the previous view, bump the tab epoch (so a read for the previous
-  // employee is dropped; in-session queued writes still go out), invalidate
-  // loadedTabRef (so the merged effect skips until reload completes), and reset
-  // smart-default. Runs BEFORE the reload effect so reload() captures the new epoch.
+  const cancelReload = useCallback((): void => {
+    tabEpochRef.current += 1;
+    loadControllerRef.current?.abort();
+    loadControllerRef.current = null;
+    setLoading(false);
+    setRetryStatus(null);
+    setLoadError('Loading was cancelled.');
+  }, []);
+
+  // When the employee, sheet, or account changes, abort any in-flight read, wipe
+  // any slot state left over from the previous view, bump the tab epoch (so a read
+  // for the previous employee is dropped; in-session queued writes still go out),
+  // invalidate loadedTabRef (so the merged effect skips until reload completes),
+  // and reset smart-default. Runs BEFORE the reload effect so reload() captures
+  // the new epoch.
   useEffect(() => {
+    loadControllerRef.current?.abort();
+    loadControllerRef.current = null;
     tabEpochRef.current += 1;
     setSlots([]);
     setPending({});
+    setLoadError(null);
+    setRetryStatus(null);
     smartDefaultAppliedRef.current = '';
     loadedTabRef.current = '';
   }, [selectedTab, sheetId, authEmail]);
 
   useEffect(() => {
     void reload();
+    return () => {
+      loadControllerRef.current?.abort();
+      loadControllerRef.current = null;
+    };
   }, [reload]);
 
   const slotsByDate = useMemo(() => {
@@ -976,40 +1032,68 @@ export function EntryPage(): JSX.Element {
     [week.weekDaysISO, slotsByDate],
   );
 
-  const currentDaySlots = slotsByDate.get(week.selectedDate) ?? [];
+  const handleCreateEmployee = useCallback(
+    async (input: { displayName: string; tabName: string }): Promise<void> => {
+      await createEmployee(input);
+      setSelectedTab(input.tabName);
+    },
+    [createEmployee],
+  );
 
-  if (status !== 'ready') {
-    return (
-      <section>
-        <p className="text-muted">Waiting on sheet data…</p>
-      </section>
-    );
-  }
+  const currentDaySlots = slotsByDate.get(week.selectedDate) ?? [];
 
   if (activeEmployees.length === 0) {
     return (
-      <section>
-        <div className="rounded-md border border-border bg-surface p-4 text-sm">
-          <p>
-            No active employees. Add one in{' '}
-            <a href="/settings" className="text-primary underline-offset-2 hover:underline">
-              Settings
-            </a>
-            .
-          </p>
-        </div>
-      </section>
+      <SheetStateGate>
+        <section className="space-y-5">
+          <header className="flex flex-wrap items-center gap-3">
+            <EmployeeDropdown
+              employees={activeEmployees}
+              value={selectedTab}
+              onChange={setSelectedTab}
+              onAddEmployee={() => setAddOpen(true)}
+              onManage={() => void navigate('/settings')}
+            />
+          </header>
+          <div className="rounded-md border border-border bg-surface p-4 text-sm flex flex-wrap items-center justify-between gap-3">
+            <p>
+              No active employees yet. Add your first employee or manage the roster in{' '}
+              <Link to="/settings" className="text-primary underline-offset-2 hover:underline">
+                Settings
+              </Link>
+              .
+            </p>
+            <button
+              type="button"
+              onClick={() => setAddOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-md bg-primary text-primary-fg px-3 py-1.5 text-sm font-medium hover:opacity-90"
+            >
+              <Plus className="w-4 h-4" aria-hidden />
+              <span>Add Employee</span>
+            </button>
+          </div>
+          <AddEmployeeModal
+            open={addOpen}
+            onClose={() => setAddOpen(false)}
+            onCreate={handleCreateEmployee}
+            existing={employees}
+          />
+        </section>
+      </SheetStateGate>
     );
   }
 
   return (
-    <section className="space-y-5">
-      <header className="flex flex-wrap items-center gap-3">
-        <EmployeeDropdown
-          employees={activeEmployees}
-          value={selectedTab}
-          onChange={setSelectedTab}
-        />
+    <SheetStateGate>
+      <section className="space-y-5">
+        <header className="flex flex-wrap items-center gap-3">
+          <EmployeeDropdown
+            employees={activeEmployees}
+            value={selectedTab}
+            onChange={setSelectedTab}
+            onAddEmployee={() => setAddOpen(true)}
+            onManage={() => void navigate('/settings')}
+          />
         <div className="inline-flex items-center gap-1">
           <button
             type="button"
@@ -1043,9 +1127,20 @@ export function EntryPage(): JSX.Element {
       </header>
 
       {loadError ? (
-        <div className="rounded-md border border-danger/40 bg-danger/10 p-3 text-sm">
-          <p className="font-medium text-danger">Couldn't load slots</p>
-          <p className="mt-1 text-fg/80">{loadError}</p>
+        <div role="alert" className="rounded-md border border-danger/40 bg-danger/10 p-3 text-sm space-y-2">
+          <div>
+            <p className="font-medium text-danger">Couldn't load slots</p>
+            <p className="mt-1 text-fg/80">{loadError}</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void reload()}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 rounded-md border border-danger/40 bg-surface px-3 py-1.5 text-sm font-medium hover:bg-surface-2 disabled:opacity-60"
+          >
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} aria-hidden />
+            <span>{loading ? 'Retrying…' : 'Retry'}</span>
+          </button>
         </div>
       ) : null}
 
@@ -1058,23 +1153,52 @@ export function EntryPage(): JSX.Element {
       />
 
       {loading && slots.length === 0 ? (
-        <div className="rounded-xl border border-border bg-surface p-6 text-sm text-muted">
-          Loading…
+        <div className="rounded-xl border border-border bg-surface p-6 text-sm text-muted space-y-2">
+          <p>Loading…</p>
+          {retryStatus ? (
+            <div className="flex flex-wrap items-center gap-3">
+              <span role="status">{formatRetryStatus(retryStatus)}</span>
+              <button
+                type="button"
+                onClick={cancelReload}
+                className="rounded-md border border-border bg-surface-2 px-2.5 py-1 text-xs font-medium text-fg hover:bg-surface"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : null}
         </div>
       ) : (
-        <DayPanel
-          date={week.selectedDate}
-          slots={currentDaySlots}
-          displayMode={settings.displayMode}
-          pendingBySlotId={pending}
-          onSlotChange={handleSlotChange}
-          onSlotDelete={handleSlotDelete}
-          onSlotRetry={handleSlotRetry}
-          onAddSlot={(type) => void handleAddSlot(type)}
-          registerInputFor={registerInputFor}
-          onEndEnter={handleEndEnter}
-          onAddAnother={handleAddAnother}
-        />
+        <>
+          {loading && retryStatus ? (
+            <div
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-border bg-surface px-4 py-2.5 text-sm text-muted"
+            >
+              <span>{formatRetryStatus(retryStatus)}</span>
+              <button
+                type="button"
+                onClick={cancelReload}
+                className="rounded-md border border-border bg-surface-2 px-2.5 py-1 text-xs font-medium text-fg hover:bg-surface"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : null}
+          <DayPanel
+            date={week.selectedDate}
+            slots={currentDaySlots}
+            displayMode={settings.displayMode}
+            pendingBySlotId={pending}
+            onSlotChange={handleSlotChange}
+            onSlotDelete={handleSlotDelete}
+            onSlotRetry={handleSlotRetry}
+            onAddSlot={(type) => void handleAddSlot(type)}
+            registerInputFor={registerInputFor}
+            onEndEnter={handleEndEnter}
+            onAddAnother={handleAddAnother}
+          />
+        </>
       )}
 
       <aside
@@ -1148,6 +1272,13 @@ export function EntryPage(): JSX.Element {
           </li>
         </ul>
       </aside>
-    </section>
+      <AddEmployeeModal
+        open={addOpen}
+        onClose={() => setAddOpen(false)}
+        onCreate={handleCreateEmployee}
+        existing={employees}
+      />
+      </section>
+    </SheetStateGate>
   );
 }

@@ -9,6 +9,21 @@ export class SheetsApiError extends Error {
   }
 }
 
+export type RetryReason = 'rate-limit' | 'server-error' | 'timeout' | 'network';
+
+export type RetryInfo = {
+  /** 1-based next attempt number (e.g. 2 means retrying for attempt 2 of maxAttempts). */
+  attempt: number;
+  /** Total attempts including the initial attempt (`maxRetries + 1`). */
+  maxAttempts: number;
+  /** Backoff delay in milliseconds before the next attempt starts. */
+  delayMs: number;
+  /** Category of failure that triggered the retry. */
+  reason: RetryReason;
+  /** HTTP status code when triggered by an HTTP response (e.g. 429, 503). */
+  status?: number;
+};
+
 export class AccountSwitchedError extends Error {
   public constructor() {
     super('Signed-in account changed before the request completed.');
@@ -43,31 +58,73 @@ export type ResilientFetchOptions = {
    * falls back to raw text). Use 'text' to return the raw response body.
    */
   responseType?: 'json' | 'text';
+  /** Optional callback invoked before each backoff sleep when a retry is scheduled. */
+  onRetry?: (info: RetryInfo) => void;
   /** Optional custom sleep function (primarily for deterministic unit tests). */
-  sleep?: (ms: number) => Promise<void>;
+  sleep?: (ms: number, signal?: AbortSignal | null) => Promise<void>;
   /** Optional random source in [0, 1) (primarily for deterministic unit tests). */
   random?: () => number;
 };
 
+// Measured limits:
+// - 15s per attempt: cold Google Sheets/Drive reads on large spreadsheets routinely take 3-8s,
+//   so 15s avoids cutting off healthy slow reads while bounding hung sockets.
 export const DEFAULT_TIMEOUT_MS = 15_000;
+// - 3 retries (4 total attempts): covers transient 429/5xx bursts without multiplying quota usage
+//   (now the sole retry layer for reads).
 export const DEFAULT_MAX_RETRIES = 3;
 export const DEFAULT_BASE_DELAY_MS = 500;
 export const DEFAULT_MAX_DELAY_MS = 8_000;
+// - 15s cumulative sleep budget: bounds total backoff wait (including Retry-After headers) across
+//   retries so a failing read does not stall the UI indefinitely.
 export const DEFAULT_MAX_TOTAL_RETRY_MS = 15_000;
 
-function defaultSleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function createAbortError(signal?: AbortSignal | null): Error {
+  if (signal?.reason instanceof Error) return signal.reason;
+  const err = new Error('The operation was aborted.');
+  err.name = 'AbortError';
+  return err;
+}
+
+function defaultSleep(ms: number, signal?: AbortSignal | null): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(createAbortError(signal));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function isRetryableStatus(status: number): boolean {
   return status === 429 || (status >= 500 && status <= 599);
 }
 
-function isAbortError(err: unknown): boolean {
+export function isAbortError(err: unknown): boolean {
   return (
     (err instanceof DOMException && err.name === 'AbortError') ||
     (err instanceof Error && err.name === 'AbortError')
   );
+}
+
+export function formatRetryStatus(info: RetryInfo, serviceName = 'Google Sheets'): string {
+  const waitSec = Math.max(1, Math.ceil(info.delayMs / 1000));
+  const prefix =
+    info.reason === 'rate-limit'
+      ? `${serviceName} is busy`
+      : info.reason === 'server-error'
+        ? `${serviceName} is temporarily unavailable`
+        : info.reason === 'timeout'
+          ? `Request to ${serviceName} timed out`
+          : `Connection to ${serviceName} was interrupted`;
+  return `${prefix} — retrying (attempt ${info.attempt} of ${info.maxAttempts}) in ${waitSec}s…`;
 }
 
 export function parseRetryAfterMs(headerValue: string | null, nowMs = Date.now()): number | null {
@@ -197,8 +254,10 @@ export async function resilientFetch<T>(
   const maxDelayMs = options?.maxDelayMs ?? DEFAULT_MAX_DELAY_MS;
   const maxTotalRetryMs = options?.maxTotalRetryMs ?? DEFAULT_MAX_TOTAL_RETRY_MS;
   const responseType = options?.responseType ?? 'json';
+  const onRetry = options?.onRetry;
   const sleep = options?.sleep ?? defaultSleep;
   const random = options?.random ?? Math.random;
+  const maxAttempts = maxRetries + 1;
 
   const method = (init?.method ?? 'GET').toUpperCase();
   const canRetry = options?.retryable ?? (method === 'GET' || method === 'HEAD');
@@ -237,13 +296,23 @@ export async function resilientFetch<T>(
 
       const status = response.status;
       if (canRetry && isRetryableStatus(status) && attempt < maxRetries) {
+        if (init?.signal?.aborted) {
+          throw createAbortError(init.signal);
+        }
         const retryAfterMs = parseRetryAfterMs(response.headers?.get?.('retry-after') ?? null);
         const delayMs = computeBackoffDelayMs(attempt, retryAfterMs, baseDelayMs, maxDelayMs, random);
         const remainingBudget = maxTotalRetryMs - elapsedRetryMs;
         if (remainingBudget > 0 && delayMs <= remainingBudget) {
           elapsedRetryMs += delayMs;
           attemptSignal.cleanup();
-          await sleep(delayMs);
+          onRetry?.({
+            attempt: attempt + 2,
+            maxAttempts,
+            delayMs,
+            reason: status === 429 ? 'rate-limit' : 'server-error',
+            status,
+          });
+          await sleep(delayMs, init?.signal);
           continue;
         }
       }
@@ -269,12 +338,21 @@ export async function resilientFetch<T>(
       const status = isTimeout ? 504 : 503;
 
       if (canRetry && attempt < maxRetries) {
+        if (init?.signal?.aborted) {
+          throw createAbortError(init.signal);
+        }
         const delayMs = computeBackoffDelayMs(attempt, null, baseDelayMs, maxDelayMs, random);
         const remainingBudget = maxTotalRetryMs - elapsedRetryMs;
         if (remainingBudget > 0 && delayMs <= remainingBudget) {
           elapsedRetryMs += delayMs;
           attemptSignal.cleanup();
-          await sleep(delayMs);
+          onRetry?.({
+            attempt: attempt + 2,
+            maxAttempts,
+            delayMs,
+            reason: kind,
+          });
+          await sleep(delayMs, init?.signal);
           continue;
         }
       }
