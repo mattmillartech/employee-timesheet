@@ -56,7 +56,7 @@ export function EmployeeDropdown({
               {e.displayName}
             </option>
           ))}
-          {(onAddEmployee || onManage) && active.length > 0 ? (
+          {onAddEmployee || onManage ? (
             <Fragment>
               <option disabled>──────────</option>
               {onAddEmployee ? <option value="__add__">+ Add Employee</option> : null}

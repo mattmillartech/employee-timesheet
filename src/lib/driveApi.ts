@@ -1,4 +1,9 @@
-import { resilientFetch, SheetsApiError } from './resilientFetch';
+import { resilientFetch, SheetsApiError, type RetryInfo } from './resilientFetch';
+
+export type DriveReadOptions = {
+  signal?: AbortSignal;
+  onRetry?: (info: RetryInfo) => void;
+};
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_BASE = 'https://www.googleapis.com/upload/drive/v3';
@@ -26,7 +31,11 @@ type DriveFile = {
   trashed?: boolean;
 };
 
-async function driveFetch<T>(path: string, token: string): Promise<T> {
+async function driveFetch<T>(
+  path: string,
+  token: string,
+  options?: DriveReadOptions,
+): Promise<T> {
   return resilientFetch<T>(
     `${DRIVE_API_BASE}${path}`,
     token,
@@ -34,8 +43,9 @@ async function driveFetch<T>(path: string, token: string): Promise<T> {
       headers: {
         'Content-Type': 'application/json',
       },
+      ...(options?.signal ? { signal: options.signal } : {}),
     },
-    { serviceName: 'Google Drive' },
+    { serviceName: 'Google Drive', onRetry: options?.onRetry },
   );
 }
 
@@ -49,13 +59,16 @@ async function driveFetch<T>(path: string, token: string): Promise<T> {
  * trashed files. Use the first entry as the "canonical" timesheet for the
  * user unless they've explicitly pointed at a different one.
  */
-export async function listAppTimesheets(token: string): Promise<DriveFile[]> {
+export async function listAppTimesheets(
+  token: string,
+  options?: DriveReadOptions,
+): Promise<DriveFile[]> {
   const q = encodeURIComponent(
     `mimeType='${SPREADSHEET_MIME}' and trashed=false`,
   );
   const fields = encodeURIComponent('files(id,name,createdTime,mimeType,trashed)');
   const path = `/files?q=${q}&fields=${fields}&orderBy=createdTime&pageSize=50&spaces=drive`;
-  const data = await driveFetch<{ files?: DriveFile[] }>(path, token);
+  const data = await driveFetch<{ files?: DriveFile[] }>(path, token, options);
   return data.files ?? [];
 }
 
@@ -72,13 +85,14 @@ export async function listAppTimesheets(token: string): Promise<DriveFile[]> {
  */
 export async function readAppPrefs(
   token: string,
+  options?: DriveReadOptions,
 ): Promise<{ prefs: AppPrefs; fileId: string } | null> {
   const q = encodeURIComponent(
     `name='${PREFS_FILE_NAME}' and mimeType='${PREFS_MIME}' and trashed=false`,
   );
   const fields = encodeURIComponent('files(id,name,modifiedTime)');
   const path = `/files?q=${q}&fields=${fields}&pageSize=10&spaces=drive&orderBy=modifiedTime desc`;
-  const data = await driveFetch<{ files?: { id: string; name: string }[] }>(path, token);
+  const data = await driveFetch<{ files?: { id: string; name: string }[] }>(path, token, options);
   const file = data.files?.[0];
   if (!file) return null;
   // Fetch the file body via resilientFetch (includes AbortController timeout,
@@ -88,8 +102,8 @@ export async function readAppPrefs(
   const text = await resilientFetch<string>(
     `${DRIVE_API_BASE}/files/${file.id}?alt=media`,
     token,
-    undefined,
-    { serviceName: 'Google Drive', responseType: 'text' },
+    options?.signal ? { signal: options.signal } : undefined,
+    { serviceName: 'Google Drive', responseType: 'text', onRetry: options?.onRetry },
   );
   if (!text) return { prefs: {}, fileId: file.id };
   try {

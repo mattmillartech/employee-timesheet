@@ -38,6 +38,11 @@ vi.mock('@/lib/sheetsApi', async (importOriginal) => {
     fetchUserInfo: (...args: unknown[]) => mockFetchUserInfo(...args),
     ensureSettingsTab: (...args: unknown[]) => mockEnsureSettingsTab(...args),
     getEmployees: (...args: unknown[]) => mockGetEmployees(...args),
+    loadSheetBootstrap: async (sheetId: string, token: string, options?: unknown) => {
+      const settings = await mockEnsureSettingsTab(sheetId, token, options);
+      const employees = await mockGetEmployees(sheetId, token, options);
+      return { settings, employees };
+    },
     readEmployeeSlots: (...args: unknown[]) => mockReadEmployeeSlots(...args),
     readEmployeeSlotsBatch: (...args: unknown[]) => mockReadEmployeeSlotsBatch(...args),
     readEmployeeRow: (...args: unknown[]) => mockReadEmployeeRow(...args),
@@ -420,7 +425,7 @@ describe('Cross-account isolation during in-place re-authentication', () => {
         'sheet-alice',
         'AliceEmp',
         'alice-token-1',
-        { bypassCache: true },
+        expect.objectContaining({ bypassCache: true }),
       );
     });
 
