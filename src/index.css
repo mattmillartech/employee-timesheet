@@ -5,7 +5,9 @@
 @theme {
   --font-sans: 'Geist Variable', ui-sans-serif, system-ui, sans-serif;
   --font-mono: 'Geist Mono Variable', ui-monospace, 'Cascadia Code', 'Fira Code', monospace;
+}
 
+:root {
   /* Nexus palette — light */
   --color-bg: #f7f3ec;           /* warm beige */
   --color-surface: #fdfbf6;      /* elevated surface */
@@ -21,7 +23,7 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  @theme {
+  :root {
     --color-bg: #16140f;
     --color-surface: #1f1c16;
     --color-surface-2: #2a251c;
@@ -34,6 +36,20 @@
     --color-danger: #e66a6a;
     --color-success: #6fbd7c;
   }
+}
+
+@theme inline {
+  --color-bg: var(--color-bg);
+  --color-surface: var(--color-surface);
+  --color-surface-2: var(--color-surface-2);
+  --color-fg: var(--color-fg);
+  --color-muted: var(--color-muted);
+  --color-border: var(--color-border);
+  --color-primary: var(--color-primary);
+  --color-primary-fg: var(--color-primary-fg);
+  --color-accent: var(--color-accent);
+  --color-danger: var(--color-danger);
+  --color-success: var(--color-success);
 }
 
 html,

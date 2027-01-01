@@ -72,7 +72,7 @@ export function ConfirmDialog({
           type="button"
           onClick={onConfirm}
           disabled={confirmBusy}
-          className="rounded-md bg-primary text-primary-fg px-4 py-2 text-sm font-medium disabled:opacity-50 disabled:cursor-not-allowed"
+          className="rounded-md bg-primary text-primary-fg px-4 py-2 text-sm font-medium hover:opacity-95 disabled:opacity-50 disabled:cursor-not-allowed transition-opacity"
         >
           {confirmLabel}
         </button>
