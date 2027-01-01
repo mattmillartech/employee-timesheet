@@ -428,7 +428,7 @@ export async function createEmployeeTab(
     }),
   });
 
-  // 2. Write the header row on the new tab
+  // 2. Write the header row on the new tab strictly before exposing it in `_Config`
   await updateRow(
     sheetId,
     tabName,
@@ -484,21 +484,14 @@ export async function updateEmployee(
 }
 
 /**
- * Rename the title of an existing sheet tab.
- * Throws if the old tab cannot be found.
+ * Rename the title of an existing sheet tab using its resolved numeric sheetId.
  */
 async function renameSheetTab(
   sheetId: string,
-  oldTitle: string,
+  numericSheetId: number,
   newTitle: string,
   token: string,
 ): Promise<void> {
-  const props = await listSheetProperties(sheetId, token);
-  const sheet = props.sheets?.find((s) => s.properties?.title === oldTitle);
-  const numericSheetId = sheet?.properties?.sheetId;
-  if (numericSheetId === undefined) {
-    throw new SheetsApiError(404, `Tab not found for rename: ${oldTitle}`);
-  }
   await sheetsFetch(`${SHEETS_API_BASE}/${sheetId}:batchUpdate`, token, {
     method: 'POST',
     body: JSON.stringify({
@@ -571,7 +564,8 @@ export async function renameEmployee(
 
   if (trimmedNewTab !== oldTabName) {
     const props = await listSheetProperties(sheetId, token);
-    const hasOld = (props.sheets ?? []).some((s) => s.properties?.title === oldTabName);
+    const oldSheet = (props.sheets ?? []).find((s) => s.properties?.title === oldTabName);
+    const hasOld = oldSheet !== undefined;
     const hasNew = (props.sheets ?? []).some((s) => s.properties?.title === trimmedNewTab);
 
     if (hasNew && hasOld) {
@@ -586,7 +580,11 @@ export async function renameEmployee(
     if (hasNew && !hasOld) {
       // Tab was already renamed outside the app (or by prior partial edit). Repair _Config only.
     } else if (!hasNew && hasOld) {
-      await renameSheetTab(sheetId, oldTabName, trimmedNewTab, token);
+      const numericSheetId = oldSheet.properties?.sheetId;
+      if (numericSheetId === undefined) {
+        throw new SheetsApiError(404, `Tab not found for rename: ${oldTabName}`);
+      }
+      await renameSheetTab(sheetId, numericSheetId, trimmedNewTab, token);
     }
   }
 

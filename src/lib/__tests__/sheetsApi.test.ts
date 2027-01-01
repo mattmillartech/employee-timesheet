@@ -207,11 +207,159 @@ describe('sheetsApi appendRows & deleteRow caching', () => {
     currentTabName = 'alice-new';
     currentNumericId = 11;
     await deleteRow(sheetId, 'alice-new', 2, 'tok');
-    // renameEmployee calls listSheetProperties (1) + renameSheetTab calls listSheetProperties (1) + post-invalidation deleteRow (1)
+    // renameEmployee calls listSheetProperties (1) + post-invalidation deleteRow (1)
     const batchCalls = fetchMock.mock.calls.filter((c) =>
       String(c[0]).includes(':batchUpdate'),
     );
     const lastBatchBody = JSON.parse(String(batchCalls[batchCalls.length - 1]?.[1]?.body));
     expect(lastBatchBody.requests[0].deleteDimension.range.sheetId).toBe(11);
+  });
+
+  it('renameEmployee calls listSheetProperties once, renames tab with resolved sheetId, invalidates cache, and throws on missing/conflicting tabs', async () => {
+    const sheetId = 'sheet-rename-1';
+    let sheetsList = [{ properties: { sheetId: 77, title: 'alice', index: 1 } }];
+
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes('fields=sheets(properties(sheetId,title,index))')) {
+        return jsonResponse({ sheets: sheetsList });
+      }
+      if (url.includes('_Config') && !url.includes('A2:E2')) {
+        return jsonResponse({
+          values: [
+            ['tabName', 'displayName', 'active', 'color', 'sortOrder'],
+            ['alice', 'Alice', 'TRUE', '', '1'],
+          ],
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const updated = await renameEmployee(sheetId, 'alice', 'alice-renamed', 'Alice Renamed', 'tok');
+    expect(updated.tabName).toBe('alice-renamed');
+    expect(updated.displayName).toBe('Alice Renamed');
+
+    const metaCalls = fetchMock.mock.calls.filter((c) =>
+      String(c[0]).includes('fields=sheets(properties(sheetId,title,index))'),
+    );
+    expect(metaCalls).toHaveLength(1);
+
+    const batchCalls = fetchMock.mock.calls.filter((c) =>
+      String(c[0]).includes(':batchUpdate'),
+    );
+    expect(batchCalls).toHaveLength(1);
+    const batchBody = JSON.parse(String(batchCalls[0]?.[1]?.body));
+    expect(batchBody.requests[0].updateSheetProperties).toEqual({
+      properties: { sheetId: 77, title: 'alice-renamed' },
+      fields: 'title',
+    });
+
+    // Missing both old and new tabs -> 404
+    sheetsList = [{ properties: { sheetId: 99, title: 'other', index: 1 } }];
+    await expect(
+      renameEmployee(sheetId, 'alice', 'alice-missing', 'Alice', 'tok'),
+    ).rejects.toMatchObject({ name: 'SheetsApiError', status: 404 });
+
+    // Conflicting: both old and new tabs exist -> 409
+    sheetsList = [
+      { properties: { sheetId: 77, title: 'alice', index: 1 } },
+      { properties: { sheetId: 88, title: 'alice-conflict', index: 2 } },
+    ];
+    await expect(
+      renameEmployee(sheetId, 'alice', 'alice-conflict', 'Alice', 'tok'),
+    ).rejects.toMatchObject({ name: 'SheetsApiError', status: 409 });
+  });
+
+  it('createEmployeeTab writes the header row strictly before appending to _Config and busts sheet cache', async () => {
+    const sheetId = 'sheet-create-order-1';
+    let resolveHeader!: (res: Response) => void;
+    let headerStarted = false;
+    let headerResolved = false;
+    let configStarted = false;
+    let configStartedAfterHeaderResolved = false;
+
+    fetchMock.mockImplementation((input) => {
+      const url = String(input);
+      if (url.includes(':batchUpdate')) {
+        return Promise.resolve(jsonResponse({}));
+      }
+      if (url.includes('/values/') && url.includes('A1%3AG1')) {
+        headerStarted = true;
+        return new Promise<Response>((res) => {
+          resolveHeader = (response) => {
+            headerResolved = true;
+            res(response);
+          };
+        });
+      }
+      if (url.includes('_Config') && url.includes(':append')) {
+        configStarted = true;
+        configStartedAfterHeaderResolved = headerResolved;
+        return Promise.resolve(jsonResponse({ updates: { updatedRange: '_Config!A3:E3' } }));
+      }
+      if (url.includes('fields=sheets(properties(sheetId,title,index))')) {
+        return Promise.resolve(
+          jsonResponse({ sheets: [{ properties: { sheetId: 5, title: 'alice', index: 1 } }] }),
+        );
+      }
+      return Promise.resolve(jsonResponse({}));
+    });
+
+    // Warm sheetIdCache so we can verify bustCacheForSheet invalidates it
+    await deleteRow(sheetId, 'alice', 2, 'tok');
+    expect(
+      fetchMock.mock.calls.filter((c) => String(c[0]).includes('fields=sheets')).length,
+    ).toBe(1);
+
+    const createPromise = createEmployeeTab(sheetId, 'charlie', 'Charlie', 'tok', 2);
+
+    // Wait for addSheet to settle and the header write to start
+    for (let i = 0; i < 10 && !headerStarted; i++) {
+      await Promise.resolve();
+    }
+
+    expect(headerStarted).toBe(true);
+    // _Config append must NOT start while the header row write is still in-flight
+    expect(configStarted).toBe(false);
+
+    resolveHeader(jsonResponse({}));
+    await createPromise;
+
+    expect(configStarted).toBe(true);
+    expect(configStartedAfterHeaderResolved).toBe(true);
+
+    // bustCacheForSheet should have invalidated sheetIdCache
+    await deleteRow(sheetId, 'alice', 2, 'tok');
+    expect(
+      fetchMock.mock.calls.filter((c) => String(c[0]).includes('fields=sheets')).length,
+    ).toBe(2);
+  });
+
+  it('createEmployeeTab does not register the employee in _Config if writing the header row fails', async () => {
+    const sheetId = 'sheet-create-header-fail-1';
+
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes(':batchUpdate')) {
+        return jsonResponse({});
+      }
+      if (url.includes('/values/') && url.includes('A1%3AG1')) {
+        return jsonResponse({ error: { message: 'Header write failed' } }, 400);
+      }
+      if (url.includes('_Config') && url.includes(':append')) {
+        return jsonResponse({ updates: { updatedRange: '_Config!A3:E3' } });
+      }
+      return jsonResponse({});
+    });
+
+    await expect(
+      createEmployeeTab(sheetId, 'charlie', 'Charlie', 'tok', 2),
+    ).rejects.toMatchObject({ name: 'SheetsApiError', status: 400 });
+
+    const configAppendCalls = fetchMock.mock.calls.filter((c) => {
+      const url = String(c[0]);
+      return url.includes('_Config') && url.includes(':append');
+    });
+    expect(configAppendCalls).toHaveLength(0);
   });
 });
