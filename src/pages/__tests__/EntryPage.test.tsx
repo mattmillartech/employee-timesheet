@@ -54,6 +54,7 @@ vi.mock('@/contexts/AuthContext', () => ({
 
 const mockCancelSheetLoad = vi.fn();
 const mockRetrySheetLoad = vi.fn();
+let mockDisplayMode: '12h' | '24h' = '24h';
 
 let sheetMockState: {
   activeEmployees: Employee[];
@@ -72,6 +73,7 @@ let sheetMockState: {
 vi.mock('@/contexts/SheetContext', () => ({
   useSheet: () => ({
     ...sheetMockState,
+    settings: { ...sheetMockState.settings, displayMode: mockDisplayMode },
     sheetId: mockSheetId,
     cancelLoad: mockCancelSheetLoad,
     retryLoad: mockRetrySheetLoad,
@@ -140,6 +142,7 @@ function sheetRow(rowIndex: number, start: string, end: string, date = '2026-12-
 
 describe('EntryPage slot sync and performance', () => {
   beforeEach(() => {
+    mockDisplayMode = '24h';
     mockAuthEmail = 'alice@example.com';
     mockAuthToken = 'test-token';
     mockSheetId = 'sheet-123';
@@ -806,39 +809,177 @@ describe('EntryPage slot sync and performance', () => {
       expect(screen.getAllByText('8.00h').length).toBeGreaterThan(0);
     });
 
-    const addSpy = vi.spyOn(window, 'addEventListener');
-    const removeSpy = vi.spyOn(window, 'removeEventListener');
-
-    // Trigger an update on the existing slot -> changes pending state twice (saving: true -> cleared)
-    const endInput = screen.getByLabelText('Work end time');
-    fireEvent.focus(endInput);
-    fireEvent.change(endInput, { target: { value: '16:00' } });
-    fireEvent.blur(endInput);
-
-    await waitFor(() => {
-      expect(screen.getByText('Saving…')).toBeTruthy();
-    });
-
+    // Flush passive effects from the initial load before attaching window listener spies.
     await act(async () => {
-      updateDef.resolve(undefined);
       await Promise.resolve();
     });
 
+    const addSpy = vi.spyOn(window, 'addEventListener');
+    const removeSpy = vi.spyOn(window, 'removeEventListener');
+    try {
+      // Trigger an update on the existing slot -> changes pending state twice (saving: true -> cleared)
+      const endInput = screen.getByLabelText('Work end time');
+      fireEvent.focus(endInput);
+      fireEvent.change(endInput, { target: { value: '16:00' } });
+      fireEvent.blur(endInput);
+
+      await waitFor(() => {
+        expect(screen.getByText('Saving…')).toBeTruthy();
+      });
+
+      const keydownAddsBeforeResolve = addSpy.mock.calls.filter((c) => c[0] === 'keydown').length;
+      const keydownRemovesBeforeResolve = removeSpy.mock.calls.filter(
+        (c) => c[0] === 'keydown',
+      ).length;
+
+      await act(async () => {
+        updateDef.resolve(undefined);
+        await Promise.resolve();
+      });
+
+      await waitFor(() => {
+        expect(screen.queryByText('Saving…')).toBeNull();
+      });
+
+      // Clearing pending state (a routine pending-only render) must NOT re-bind keydown.
+      // Note: the initial slot change mutates `slots` -> `slotsByDate` -> `queueFocusOnDay`,
+      // which legitimately updates keydown once; resolving `updateDef` only mutates `pending`
+      // and must register 0 additional keydown listeners.
+      const keydownAdds = addSpy.mock.calls.filter((c) => c[0] === 'keydown');
+      const keydownRemoves = removeSpy.mock.calls.filter((c) => c[0] === 'keydown');
+      expect(keydownAdds.length).toBe(keydownAddsBeforeResolve);
+      expect(keydownRemoves.length).toBe(keydownRemovesBeforeResolve);
+      expect(keydownAdds.length).toBeLessThanOrEqual(1);
+      expect(keydownRemoves.length).toBeLessThanOrEqual(1);
+    } finally {
+      addSpy.mockRestore();
+      removeSpy.mockRestore();
+    }
+  });
+
+  it('shows mode-aware keyboard shortcuts legend in 24h vs 12h display mode', async () => {
+    mockReadEmployeeSlots.mockResolvedValue([]);
+
+    mockDisplayMode = '24h';
+    const { unmount } = renderEntryPage('/entry?date=2026-12-20');
+    await screen.findByLabelText('Work start time');
+    const legend24 = screen.getByLabelText('Keyboard shortcuts');
+    expect(legend24.textContent).toMatch(/auto-formats to 07:00 and hops to the End field/i);
+    unmount();
+
+    mockDisplayMode = '12h';
+    renderEntryPage('/entry?date=2026-12-20');
+    await screen.findByLabelText('Work start time');
+    const legend12 = screen.getByLabelText('Keyboard shortcuts');
+    expect(legend12.textContent).not.toMatch(/hops to the End field/i);
+    expect(legend12.textContent).toContain('7:00 AM');
+    expect(legend12.textContent).toContain('330pm');
+    expect(legend12.textContent).toContain('0700');
+  });
+
+  it('warns and blocks appendRows on a new 0.00h slot, and renders +1d and appends exact hours on an overnight slot', async () => {
+    mockReadEmployeeSlots.mockResolvedValue([]);
+    mockAppendRows.mockResolvedValue(2);
+
+    renderEntryPage('/entry?date=2026-12-20');
+    const start = await screen.findByLabelText('Work start time');
+    const end = screen.getByLabelText('Work end time');
+
+    // Equal start and end times -> inline warning, zero sheet appends
+    fireEvent.focus(start);
+    fireEvent.change(start, { target: { value: '0900' } });
+    fireEvent.focus(end);
+    fireEvent.change(end, { target: { value: '0900' } });
+    fireEvent.blur(end);
+
+    const status = await screen.findByRole('status');
+    expect(status.textContent).toMatch(/0\.00h/i);
+    expect(status.textContent).toMatch(/do not save/i);
+    expect(mockAppendRows).not.toHaveBeenCalled();
+
+    // Move to Monday and enter a fresh overnight shift (22:00 -> 06:00) -> +1d badge and 1 appendRows with 8 hours
+    fireEvent.keyDown(window, { key: 'ArrowRight', altKey: true });
     await waitFor(() => {
-      expect(screen.queryByText('Saving…')).toBeNull();
+      expect(screen.getByText(/Monday, December 21, 2026/)).toBeTruthy();
+    });
+    const monStart = screen.getByLabelText('Work start time');
+    const monEnd = screen.getByLabelText('Work end time');
+    fireEvent.focus(monStart);
+    fireEvent.change(monStart, { target: { value: '2200' } });
+    fireEvent.blur(monStart);
+    fireEvent.focus(monEnd);
+    fireEvent.change(monEnd, { target: { value: '0600' } });
+    fireEvent.blur(monEnd);
+
+    await waitFor(() => expect(mockAppendRows).toHaveBeenCalledTimes(1));
+    expect(screen.getByText('+1d')).toBeTruthy();
+    expect(screen.queryByRole('status')).toBeNull();
+    expect(mockAppendRows).toHaveBeenCalledWith(
+      'sheet-123',
+      'alice',
+      [expect.arrayContaining(['2026-12-21', "'22:00", "'06:00", 8])],
+      'test-token',
+      expect.any(String),
+    );
+  });
+
+  it('shows 0.00h in WeekStrip for a day with a persisted zero-hour slot', async () => {
+    mockReadEmployeeSlots.mockResolvedValue([sheetRow(2, '09:00', '09:00', '2026-12-20')]);
+
+    renderEntryPage('/entry?date=2026-12-20');
+    await screen.findByLabelText('Work start time');
+
+    const tabs = screen.getAllByRole('tab');
+    expect(tabs[0]?.textContent).toContain('0.00h');
+  });
+
+  it('steps across week boundaries on Alt+Left from Sunday and Alt+Right from Saturday without smart-default override and focuses input', async () => {
+    // Previous week has a persisted slot on Saturday 2026-12-19 (while Sun..Fri are empty,
+    // which smart-default would jump to if it were not bypassed).
+    // Next week has a persisted slot on Sunday 2026-12-27.
+    mockReadEmployeeSlots.mockResolvedValue([
+      { ...sheetRow(2, '08:00', '12:00', '2026-12-19'), day: 'Sat' },
+      sheetRow(3, '09:00', '17:00', '2026-12-27'),
+    ]);
+
+    renderEntryPage('/entry?date=2026-12-20');
+    await screen.findByLabelText('Work start time');
+    expect(screen.getByText(/Sunday, December 20, 2026/)).toBeTruthy();
+
+    // Alt+Left on Sunday Dec 20 -> Saturday Dec 19 (previous week), focused on its Start input
+    fireEvent.keyDown(window, { key: 'ArrowLeft', altKey: true });
+
+    await waitFor(() => {
+      expect(screen.getByText(/Saturday, December 19, 2026/)).toBeTruthy();
+    });
+    const prevSatStart = screen.getByLabelText('Work start time') as HTMLInputElement;
+    expect(prevSatStart.value).toBe('08:00');
+    await waitFor(() => {
+      expect(document.activeElement).toBe(prevSatStart);
     });
 
-    // Clearing pending state (a routine pending-only render) must NOT re-bind keydown.
-    // Note: the initial slot change mutates `slots` -> `slotsByDate` -> `queueFocusOnDay`,
-    // which legitimately updates keydown once; resolving `updateDef` only mutates `pending`
-    // and must register 0 additional keydown listeners.
-    const keydownAdds = addSpy.mock.calls.filter((c) => c[0] === 'keydown');
-    const keydownRemoves = removeSpy.mock.calls.filter((c) => c[0] === 'keydown');
-    expect(keydownAdds.length).toBeLessThanOrEqual(1);
-    expect(keydownRemoves.length).toBeLessThanOrEqual(1);
+    // Alt+Right on Saturday Dec 19 -> Sunday Dec 20
+    fireEvent.keyDown(window, { key: 'ArrowRight', altKey: true });
+    await waitFor(() => {
+      expect(screen.getByText(/Sunday, December 20, 2026/)).toBeTruthy();
+    });
 
-    addSpy.mockRestore();
-    removeSpy.mockRestore();
+    // Click Saturday Dec 26, then press Alt+Right -> Sunday Dec 27 (next week), focused
+    const satTab = screen.getAllByRole('tab')[6]!;
+    fireEvent.click(satTab);
+    await waitFor(() => {
+      expect(screen.getByText(/Saturday, December 26, 2026/)).toBeTruthy();
+    });
+
+    fireEvent.keyDown(window, { key: 'ArrowRight', altKey: true });
+    await waitFor(() => {
+      expect(screen.getByText(/Sunday, December 27, 2026/)).toBeTruthy();
+    });
+    const nextSunStart = screen.getByLabelText('Work start time') as HTMLInputElement;
+    expect(nextSunStart.value).toBe('09:00');
+    await waitFor(() => {
+      expect(document.activeElement).toBe(nextSunStart);
+    });
   });
 
   it('shows sheet error with Retry button instead of waiting placeholder when sheet status is error', () => {
