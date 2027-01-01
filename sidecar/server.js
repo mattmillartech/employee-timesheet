@@ -27,6 +27,8 @@ import {
   updateEmployee,
   upsertSlots,
 } from './lib/sheetsClient.js';
+import { CONFIG_TAB_NAME, TAB_NAME_RE } from '../shared/sheetsSchema.mjs';
+import { HHMM_RE } from '../shared/timeUtils.mjs';
 
 const app = express();
 const PORT = Number(process.env.SIDECAR_PORT ?? 3001);
@@ -109,8 +111,8 @@ function requireSheetId(req, res) {
 const SlotInput = z.object({
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'date must be YYYY-MM-DD'),
   slotType: z.enum(['work', 'break']),
-  start: z.string().regex(/^([01]\d|2[0-3]):([0-5]\d)$/, 'start must be HH:MM (24h)'),
-  end: z.string().regex(/^([01]\d|2[0-3]):([0-5]\d)$/, 'end must be HH:MM (24h)'),
+  start: z.string().regex(HHMM_RE, 'start must be HH:MM (24h)'),
+  end: z.string().regex(HHMM_RE, 'end must be HH:MM (24h)'),
   hours: z.number().finite(),
   notes: z.string().optional().default(''),
   day: z.string().optional(),
@@ -123,7 +125,7 @@ const SlotsArray = z.array(SlotInput).min(1).max(200);
 const DeleteKey = z.object({
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'date must be YYYY-MM-DD'),
   slotType: z.enum(['work', 'break']),
-  start: z.string().regex(/^([01]\d|2[0-3]):([0-5]\d)$/, 'start must be HH:MM (24h)'),
+  start: z.string().regex(HHMM_RE, 'start must be HH:MM (24h)'),
 });
 const DeleteKeysArray = z.array(DeleteKey).min(1).max(200);
 
@@ -135,7 +137,7 @@ const EmployeeCreateInput = z.object({
   tabName: z
     .string()
     .regex(
-      /^[a-z0-9][a-z0-9-]{0,62}$/,
+      TAB_NAME_RE,
       'tabName must be lowercase a-z0-9 + hyphens, start with alnum, ≤ 63 chars',
     ),
   displayName: z.string().min(1, 'displayName is required').max(120),
@@ -149,7 +151,7 @@ const EmployeePatchInput = z
     tabName: z
       .string()
       .regex(
-        /^[a-z0-9][a-z0-9-]{0,62}$/,
+        TAB_NAME_RE,
         'tabName must be lowercase a-z0-9 + hyphens, start with alnum, ≤ 63 chars',
       )
       .optional(),
@@ -196,7 +198,7 @@ app.post('/api/employees', async (req, res) => {
         .status(400)
         .json({ error: 'invalid_body', issues: parsed.error.issues });
     }
-    const created = await withMutex(`${sheetId}:_Config`, () =>
+    const created = await withMutex(`${sheetId}:${CONFIG_TAB_NAME}`, () =>
       createEmployee(sheetId, parsed.data, req.accessToken),
     );
     res.status(201).json(created);
@@ -220,7 +222,7 @@ app.patch('/api/employees/:tabName', async (req, res) => {
         .json({ error: 'invalid_body', issues: parsed.error.issues });
     }
     const patch = parsed.data;
-    const updated = await withMutex(`${sheetId}:_Config`, async () => {
+    const updated = await withMutex(`${sheetId}:${CONFIG_TAB_NAME}`, async () => {
       if (patch.tabName && patch.tabName !== tabName) {
         // rename path — if displayName not supplied in this patch, renameEmployee preserves existing
         return renameEmployee(sheetId, tabName, patch.tabName, patch.displayName, req.accessToken, patch);
@@ -248,7 +250,7 @@ app.put('/api/employees/order', async (req, res) => {
         .status(400)
         .json({ error: 'invalid_body', issues: parsed.error.issues });
     }
-    const result = await withMutex(`${sheetId}:_Config`, () =>
+    const result = await withMutex(`${sheetId}:${CONFIG_TAB_NAME}`, () =>
       reorderEmployees(sheetId, parsed.data.orderedTabNames, req.accessToken),
     );
     res.json({ ok: true, ...result });

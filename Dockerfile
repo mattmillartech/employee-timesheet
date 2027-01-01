@@ -17,6 +17,7 @@ COPY package*.json ./
 RUN npm ci
 
 COPY tsconfig.json tsconfig.node.json vite.config.ts index.html ./
+COPY shared ./shared
 COPY src ./src
 
 RUN npm run build
@@ -36,6 +37,7 @@ WORKDIR /app/sidecar
 COPY sidecar/package*.json ./
 RUN npm ci --omit=dev
 COPY sidecar/ ./
+COPY shared/ /app/shared/
 
 # Nginx + supervisor config
 COPY nginx.conf /etc/nginx/nginx.conf

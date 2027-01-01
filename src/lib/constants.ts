@@ -1,4 +1,12 @@
-export const CONFIG_TAB_NAME = '_Config';
+export {
+  CONFIG_COLUMNS,
+  CONFIG_TAB_NAME,
+  DAY_ABBREVIATIONS,
+  EMPLOYEE_COLUMNS,
+  SHEETS_API_BASE,
+  TAB_NAME_RE,
+} from '../../shared/sheetsSchema.mjs';
+
 export const SETTINGS_TAB_NAME = '_Settings';
 export const DASHBOARD_TAB_NAME = 'Dashboard';
 export const ALL_SLOTS_TAB_NAME = '_AllSlots';
@@ -13,7 +21,6 @@ export const SETTING_KEYS = {
 export const DEFAULT_TIMEZONE = 'America/Toronto';
 export const DEFAULT_DISPLAY_MODE = '24h' as const;
 
-export const SHEETS_API_BASE = 'https://sheets.googleapis.com/v4/spreadsheets';
 export const USERINFO_ENDPOINT = 'https://www.googleapis.com/oauth2/v3/userinfo';
 
 export const SHEETS_SCOPE = 'https://www.googleapis.com/auth/spreadsheets';
@@ -26,12 +33,7 @@ export const USERINFO_SCOPE = 'https://www.googleapis.com/auth/userinfo.email';
 export const DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
 export const SCOPES = [SHEETS_SCOPE, USERINFO_SCOPE, DRIVE_FILE_SCOPE].join(' ');
 
-/** Columns on every employee tab, in order. Row 1 is the header row. */
-export const EMPLOYEE_COLUMNS = ['date', 'day', 'slotType', 'start', 'end', 'hours', 'notes'] as const;
 export const EMPLOYEE_RANGE = 'A:G';
-
-/** Columns on the `_Config` tab, in order. Row 1 is the header row. */
-export const CONFIG_COLUMNS = ['tabName', 'displayName', 'active', 'color', 'sortOrder'] as const;
 export const CONFIG_RANGE = 'A:E';
 
 /** Legacy single-sheet key. Retained so pre-multi-user deployments keep working. */
@@ -58,8 +60,6 @@ export const TOKEN_PROACTIVE_REFRESH_MS = 5 * 60_000;
  * Google sign-in.
  */
 export const SILENT_TOKEN_REFRESH_TIMEOUT_MS = 15_000;
-
-export const DAY_ABBREVIATIONS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
 
 function parseAllowedEmails(raw: string): readonly string[] {
   return raw
