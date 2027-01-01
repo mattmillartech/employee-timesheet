@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type JSX } from 'react';
-import { useNavigate } from 'react-router';
+import { Link, useNavigate } from 'react-router';
 import { toast } from 'sonner';
-import { RefreshCw, FileSpreadsheet } from 'lucide-react';
+import { RefreshCw, FileSpreadsheet, Plus } from 'lucide-react';
 import { useSheet } from '@/contexts/SheetContext';
 import { isAccountSwitchedError, useSheetRunner } from '@/hooks/useSheetData';
+import { useCreateEmployee } from '@/hooks/useCreateEmployee';
+import { AddEmployeeModal } from '@/components/ui/AddEmployeeModal';
+import { SheetStateGate } from '@/components/ui/SheetStateGate';
 import { DashboardFilters } from '@/components/dashboard/DashboardFilters';
 import { WeekViewTable } from '@/components/dashboard/WeekViewTable';
 import { RangeSummaryTable } from '@/components/dashboard/RangeSummaryTable';
@@ -17,9 +20,10 @@ import { nowInTimezone, shiftRange } from '@/lib/dateUtils';
 import type { DashboardScope, RangeKind, Slot } from '@/types';
 
 export function DashboardPage(): JSX.Element {
-  const { sheetId, status, error, employees, activeEmployees, settings } = useSheet();
+  const { sheetId, status, employees = [], activeEmployees, settings } = useSheet();
   const run = useSheetRunner();
   const navigate = useNavigate();
+  const handleCreateEmployee = useCreateEmployee();
 
   const [scope, setScope] = useState<DashboardScope>({ kind: 'all' });
   const [range, setRange] = useState<RangeKind>('week');
@@ -31,6 +35,7 @@ export function DashboardPage(): JSX.Element {
   const [withoutTab, setWithoutTab] = useState<string[]>([]);
   const latestLoadRef = useRef(0);
   const [syncing, setSyncing] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
 
   const employeesToLoad = useMemo(
     () =>
@@ -127,27 +132,9 @@ export function DashboardPage(): JSX.Element {
     navigate(`/entry?employee=${encodeURIComponent(tabName)}&date=${encodeURIComponent(dateISO)}`);
   };
 
-  if (status === 'loading') {
-    return (
-      <section className="p-6">
-        <p className="text-muted">Loading sheet data…</p>
-      </section>
-    );
-  }
-
-  if (status === 'error') {
-    return (
-      <section className="p-6">
-        <div className="rounded-md border border-danger/40 bg-danger/10 p-4 text-sm">
-          <p className="font-medium text-danger">Couldn't load sheet</p>
-          <p className="mt-1 text-fg/80">{error}</p>
-        </div>
-      </section>
-    );
-  }
-
   return (
-    <section className="p-6 space-y-4">
+    <SheetStateGate>
+      <section className="p-6 space-y-4">
       <header className="flex flex-wrap items-start gap-3 justify-between">
         <div>
           <h2 className="text-xl font-semibold">Dashboard</h2>
@@ -201,14 +188,22 @@ export function DashboardPage(): JSX.Element {
       />
 
       {activeEmployees.length === 0 ? (
-        <div className="rounded-md border border-border bg-surface p-4 text-sm">
+        <div className="rounded-md border border-border bg-surface p-4 text-sm flex flex-wrap items-center justify-between gap-3">
           <p>
-            No active employees. Add one in{' '}
-            <a href="/settings" className="text-primary underline-offset-2 hover:underline">
+            No active employees yet. Add your first employee or manage the roster in{' '}
+            <Link to="/settings" className="text-primary underline-offset-2 hover:underline">
               Settings
-            </a>
+            </Link>
             .
           </p>
+          <button
+            type="button"
+            onClick={() => setAddOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-md bg-primary text-primary-fg px-3 py-1.5 text-sm font-medium hover:opacity-90"
+          >
+            <Plus className="w-4 h-4" aria-hidden />
+            <span>Add Employee</span>
+          </button>
         </div>
       ) : loadError ? (
         <div
@@ -245,6 +240,13 @@ export function DashboardPage(): JSX.Element {
       ) : (
         <RangeSummaryTable view={view} />
       )}
+      <AddEmployeeModal
+        open={addOpen}
+        onClose={() => setAddOpen(false)}
+        onCreate={handleCreateEmployee}
+        existing={employees}
+      />
     </section>
+    </SheetStateGate>
   );
 }

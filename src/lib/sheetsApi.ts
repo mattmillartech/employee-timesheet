@@ -137,6 +137,33 @@ export async function fetchUserInfo(token: string): Promise<GoogleUserInfo> {
   });
 }
 
+const SHEETS_URL_ID_RE = /\/spreadsheets\/(?:u\/\d+\/)?d\/([a-zA-Z0-9-_]+)/;
+const RAW_SHEET_ID_RE = /^[a-zA-Z0-9-_]+$/;
+
+/**
+ * Extract a Google Sheets spreadsheet ID from either a full Google Sheets URL
+ * (e.g. `https://docs.google.com/spreadsheets/d/<ID>/edit#gid=0`) or a raw ID.
+ * Returns `null` if the input is empty or not a valid URL/ID.
+ */
+export function parseSheetId(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const urlMatch = SHEETS_URL_ID_RE.exec(trimmed);
+  if (urlMatch?.[1]) return urlMatch[1];
+  if (RAW_SHEET_ID_RE.test(trimmed)) return trimmed;
+  return null;
+}
+
+/**
+ * Lightweight access check for a spreadsheet ID before persisting it to
+ * localStorage or Drive preferences. Throws a normalized `SheetsApiError`
+ * if the sheet does not exist or the signed-in account lacks access.
+ */
+export async function verifySheetAccess(sheetId: string, token: string): Promise<void> {
+  const url = `${SHEETS_API_BASE}/${encodeURIComponent(sheetId)}?fields=spreadsheetId`;
+  await sheetsFetch<{ spreadsheetId?: string }>(url, token);
+}
+
 /**
  * Create a fresh spreadsheet in the signed-in user's Drive, pre-populated with
  * a `_Config` tab + header row. Returns the new spreadsheet's ID.
