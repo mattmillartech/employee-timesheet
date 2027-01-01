@@ -1,7 +1,7 @@
 import type { JSX } from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import clsx from 'clsx';
-import { format } from '@/lib/dateUtils';
+import { format, sundayOf } from '@/lib/dateUtils';
 import { startOfMonth, startOfYear } from 'date-fns';
 import type { DashboardScope, Employee, RangeKind } from '@/types';
 
@@ -12,7 +12,7 @@ export type DashboardFiltersProps = {
   range: RangeKind;
   onRangeChange: (next: RangeKind) => void;
   anchor: Date;
-  onAnchorChange: (next: Date) => void;
+  onResetToday: () => void;
   onShiftAnchor: (direction: -1 | 1) => void;
 };
 
@@ -30,13 +30,13 @@ export function DashboardFilters({
   range,
   onRangeChange,
   anchor,
-  onAnchorChange,
+  onResetToday,
   onShiftAnchor,
 }: DashboardFiltersProps): JSX.Element {
   const anchorLabel = (() => {
     switch (range) {
       case 'week':
-        return `Week of ${format(anchor, 'MMM d, yyyy')}`;
+        return `Week of ${format(sundayOf(anchor), 'MMM d, yyyy')}`;
       case 'month':
         return format(startOfMonth(anchor), 'MMMM yyyy');
       case 'year':
@@ -99,29 +99,32 @@ export function DashboardFilters({
       </div>
 
       {range !== 'all' ? (
-        <div className="inline-flex items-center gap-1">
+        <div className="inline-flex items-center gap-2">
+          <div className="inline-flex items-center rounded-md border border-border bg-surface">
+            <button
+              type="button"
+              onClick={() => onShiftAnchor(-1)}
+              aria-label={`Previous ${range}`}
+              className="p-1.5 rounded-l-md hover:bg-surface-2 focus:outline-none focus:ring-2 focus:ring-primary"
+            >
+              <ChevronLeft className="w-4 h-4" aria-hidden />
+            </button>
+            <span className="text-sm px-3 py-1.5">{anchorLabel}</span>
+            <button
+              type="button"
+              onClick={() => onShiftAnchor(1)}
+              aria-label={`Next ${range}`}
+              className="p-1.5 rounded-r-md hover:bg-surface-2 focus:outline-none focus:ring-2 focus:ring-primary"
+            >
+              <ChevronRight className="w-4 h-4" aria-hidden />
+            </button>
+          </div>
           <button
             type="button"
-            onClick={() => onShiftAnchor(-1)}
-            aria-label={`Previous ${range}`}
-            className="p-1.5 rounded-md hover:bg-surface-2"
+            onClick={() => onResetToday()}
+            className="text-sm px-3 py-1.5 rounded-md border border-border bg-surface hover:bg-surface-2 focus:outline-none focus:ring-2 focus:ring-primary"
           >
-            <ChevronLeft className="w-4 h-4" aria-hidden />
-          </button>
-          <button
-            type="button"
-            onClick={() => onAnchorChange(new Date())}
-            className="text-sm px-3 py-1.5 rounded-md border border-border bg-surface hover:bg-surface-2"
-          >
-            {anchorLabel}
-          </button>
-          <button
-            type="button"
-            onClick={() => onShiftAnchor(1)}
-            aria-label={`Next ${range}`}
-            className="p-1.5 rounded-md hover:bg-surface-2"
-          >
-            <ChevronRight className="w-4 h-4" aria-hidden />
+            Today
           </button>
         </div>
       ) : (

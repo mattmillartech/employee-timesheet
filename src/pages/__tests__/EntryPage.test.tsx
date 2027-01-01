@@ -956,6 +956,16 @@ describe('EntryPage slot sync and performance', () => {
     });
   });
 
+  it('exposes a jump-to-today accessible label and title on the week-range button', async () => {
+    mockReadEmployeeSlots.mockResolvedValue([]);
+    renderEntryPage('/entry?date=2026-04-08');
+
+    const weekBtn = await screen.findByRole('button', {
+      name: /Apr 5 – 11, 2026.*jump to today/i,
+    });
+    expect(weekBtn.getAttribute('title')).toMatch(/jump to today/i);
+  });
+
   it('retries a failed delete via the Retry button by calling deleteRow again without calling updateRow', async () => {
     const row = sheetRow(2, '07:00', '15:00');
     mockReadEmployeeSlots.mockResolvedValue([row]);
