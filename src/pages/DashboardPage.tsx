@@ -14,7 +14,7 @@ import {
   readEmployeeSlotsBatch,
 } from '@/lib/sheetsApi';
 import { nowInTimezone, shiftRange } from '@/lib/dateUtils';
-import type { DashboardScope, RangeKind, Slot } from '@/types';
+import type { DashboardScope, Employee, RangeKind, Slot } from '@/types';
 
 export function DashboardPage(): JSX.Element {
   const { sheetId, status, error, employees, activeEmployees, settings } = useSheet();
@@ -28,17 +28,9 @@ export function DashboardPage(): JSX.Element {
   const [hasLoaded, setHasLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [withoutTab, setWithoutTab] = useState<string[]>([]);
+  const [missingTabEmployees, setMissingTabEmployees] = useState<Employee[]>([]);
   const latestLoadRef = useRef(0);
   const [syncing, setSyncing] = useState(false);
-
-  const employeesToLoad = useMemo(
-    () =>
-      scope.kind === 'all'
-        ? activeEmployees
-        : activeEmployees.filter((e) => e.tabName === scope.tabName),
-    [activeEmployees, scope],
-  );
 
   const loadSlots = useCallback(
     async (options?: { bypassCache?: boolean }): Promise<void> => {
@@ -47,9 +39,9 @@ export function DashboardPage(): JSX.Element {
       if (!sheetId || status !== 'ready') return;
       const thisLoad = latestLoadRef.current;
       const isLatest = (): boolean => latestLoadRef.current === thisLoad;
-      if (employeesToLoad.length === 0) {
+      if (activeEmployees.length === 0) {
         setSlotsByEmployee(new Map());
-        setWithoutTab([]);
+        setMissingTabEmployees([]);
         setLoading(false);
         setLoadError(null);
         setHasLoaded(true);
@@ -58,20 +50,19 @@ export function DashboardPage(): JSX.Element {
       setLoading(true);
       setLoadError(null);
       try {
-        // Use batch read for all requested employees in ONE Sheets read request.
-        // This is the key change to avoid "Read requests per minute per user" quota exhaustion
-        // when there are multiple active employees (the previous per-employee map would issue N requests).
+        // Use batch read for all active employees in ONE Sheets read request so scope switches
+        // filter in memory without issuing extra Sheets reads.
         const map = await run((t) =>
           readEmployeeSlotsBatch(
             sheetId,
-            employeesToLoad.map((e) => e.tabName),
+            activeEmployees.map((e) => e.tabName),
             t,
             { bypassCache: options?.bypassCache },
           ),
         );
         if (!isLatest()) return;
         setSlotsByEmployee(map);
-        setWithoutTab(employeesToLoad.filter((e) => !map.has(e.tabName)).map((e) => e.displayName));
+        setMissingTabEmployees(activeEmployees.filter((e) => !map.has(e.tabName)));
         setHasLoaded(true);
       } catch (err) {
         if (isAccountSwitchedError(err)) return;
@@ -80,19 +71,28 @@ export function DashboardPage(): JSX.Element {
         if (isLatest()) setLoading(false);
       }
     },
-    [employeesToLoad, run, sheetId, status],
+    [activeEmployees, run, sheetId, status],
   );
 
   // Another sheet: its hours have not been loaded yet, so show no totals.
   useEffect(() => {
     setHasLoaded(false);
     setSlotsByEmployee(new Map());
-    setWithoutTab([]);
+    setMissingTabEmployees([]);
   }, [sheetId]);
 
   useEffect(() => {
     void loadSlots();
   }, [loadSlots]);
+
+  const withoutTab = useMemo(
+    () =>
+      (scope.kind === 'all'
+        ? missingTabEmployees
+        : missingTabEmployees.filter((e) => e.tabName === scope.tabName)
+      ).map((e) => e.displayName),
+    [missingTabEmployees, scope],
+  );
 
   const view = useMemo(
     () =>
