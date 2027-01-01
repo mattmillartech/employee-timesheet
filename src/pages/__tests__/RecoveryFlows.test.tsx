@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { MemoryRouter, Route, Routes } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SheetStatus } from '@/contexts/SheetContext';
-import type { RetryInfo } from '@/lib/resilientFetch';
+import { SheetsApiError, type RetryInfo } from '@/lib/resilientFetch';
 import type { Employee } from '@/types';
 
 const mockReadEmployeeSlots = vi.fn();
@@ -222,7 +222,7 @@ describe('DashboardPage, EntryPage, and SettingsPage recovery flows', () => {
     ];
     mockSheetValue.activeEmployees = mockSheetValue.employees;
     mockReadEmployeeSlots
-      .mockRejectedValueOnce(new Error('Temporary read failure'))
+      .mockRejectedValueOnce(new SheetsApiError(503, 'Temporary read failure'))
       .mockResolvedValueOnce([]);
 
     render(
@@ -232,13 +232,13 @@ describe('DashboardPage, EntryPage, and SettingsPage recovery flows', () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByText('Temporary read failure')).toBeTruthy();
+      expect(screen.getByText(/Google is temporarily unavailable/i)).toBeTruthy();
     });
 
     fireEvent.click(screen.getByRole('button', { name: /Retry/i }));
 
     await waitFor(() => {
-      expect(screen.queryByText('Temporary read failure')).toBeNull();
+      expect(screen.queryByText(/Google is temporarily unavailable/i)).toBeNull();
     });
     expect(mockReadEmployeeSlots).toHaveBeenCalledTimes(2);
   });
@@ -246,7 +246,7 @@ describe('DashboardPage, EntryPage, and SettingsPage recovery flows', () => {
   it('SettingsPage syncs sheetIdDraft with sheetId updates, accepts pasted URLs, and shows inline validation errors', async () => {
     mockSheetValue.sheetId = 'initial-sheet';
     mockValidateAndSetSheetId
-      .mockRejectedValueOnce(new Error('You do not have permission to access this sheet.'))
+      .mockRejectedValueOnce(new SheetsApiError(403, 'Forbidden'))
       .mockResolvedValueOnce('1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms');
 
     const { rerender } = render(
@@ -275,7 +275,7 @@ describe('DashboardPage, EntryPage, and SettingsPage recovery flows', () => {
 
     await waitFor(() => {
       expect(screen.getByRole('alert').textContent).toContain(
-        'You do not have permission to access this sheet.',
+        "You don't have permission to access this Google Sheet",
       );
     });
     expect(mockValidateAndSetSheetId).toHaveBeenCalledWith(pastedUrl);

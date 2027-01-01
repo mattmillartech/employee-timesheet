@@ -137,24 +137,33 @@ describe('SettingsPage', () => {
     const aliceToggle = screen.getByRole('button', { name: 'Alice active' }) as HTMLButtonElement;
     fireEvent.click(aliceToggle);
     await waitFor(() => {
-      expect(mockToastError).toHaveBeenCalledWith('Toggle write failed');
+      expect(mockToastError).toHaveBeenCalledTimes(1);
     });
+    expect(mockToastError).toHaveBeenLastCalledWith(
+      'Something went wrong. Please try again, or refresh the page if the problem continues.',
+    );
     expect(aliceToggle.disabled).toBe(false);
 
     // 2. Timezone change failure
     const tzSelect = screen.getByLabelText('Timezone') as HTMLSelectElement;
     fireEvent.change(tzSelect, { target: { value: 'UTC' } });
     await waitFor(() => {
-      expect(mockToastError).toHaveBeenCalledWith('Timezone write failed');
+      expect(mockToastError).toHaveBeenCalledTimes(2);
     });
+    expect(mockToastError).toHaveBeenLastCalledWith(
+      'Something went wrong. Please try again, or refresh the page if the problem continues.',
+    );
     expect(tzSelect.disabled).toBe(false);
 
     // 3. Display mode change failure
     const mode12h = screen.getByRole('button', { name: '12h' }) as HTMLButtonElement;
     fireEvent.click(mode12h);
     await waitFor(() => {
-      expect(mockToastError).toHaveBeenCalledWith('Display mode write failed');
+      expect(mockToastError).toHaveBeenCalledTimes(3);
     });
+    expect(mockToastError).toHaveBeenLastCalledWith(
+      'Something went wrong. Please try again, or refresh the page if the problem continues.',
+    );
     expect(mode12h.disabled).toBe(false);
   });
 });

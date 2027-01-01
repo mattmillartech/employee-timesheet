@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Employee } from '@/types';
+import { SheetsApiError } from '@/lib/resilientFetch';
 import { AddEmployeeModal } from '../AddEmployeeModal';
 import { EditEmployeeModal } from '../EditEmployeeModal';
 
@@ -29,7 +30,7 @@ afterEach(() => {
 describe('AddEmployeeModal', () => {
   it('closes on dialog cancel event (Escape) from any button and announces create errors with role="alert"', async () => {
     const onClose = vi.fn();
-    const onCreate = vi.fn().mockRejectedValue(new Error('Sheets 503 unavailable'));
+    const onCreate = vi.fn().mockRejectedValue(new SheetsApiError(503, 'Sheets 503 unavailable'));
 
     render(
       <AddEmployeeModal
@@ -46,7 +47,8 @@ describe('AddEmployeeModal', () => {
 
     const alert = await screen.findByRole('alert');
     expect(alert.textContent).toContain('Create failed');
-    expect(alert.textContent).toContain('Sheets 503 unavailable');
+    expect(alert.textContent).toContain('Google is temporarily unavailable');
+    expect(alert.textContent).not.toContain('Sheets 503 unavailable');
 
     // Escape from Cancel button triggers native cancel event on <dialog>
     const cancelBtn = screen.getByRole('button', { name: 'Cancel' });
@@ -72,7 +74,8 @@ describe('EditEmployeeModal', () => {
       />,
     );
 
-    const tabInput = screen.getByLabelText('Sheet tab name (slug)');
+    fireEvent.click(screen.getByRole('button', { name: 'Advanced' }));
+    const tabInput = screen.getByLabelText('Google Sheet tab name');
     const saveBtn = screen.getByRole('button', { name: 'Save Changes' }) as HTMLButtonElement;
 
     // Invalid characters (uppercase + spaces + leading hyphen)
@@ -124,7 +127,8 @@ describe('EditEmployeeModal', () => {
 
     const alert = await screen.findByRole('alert');
     expect(alert.textContent).toContain('Save failed');
-    expect(alert.textContent).toContain('Rename failed on server');
+    expect(alert.textContent).toContain('Something went wrong');
+    expect(alert.textContent).not.toContain('Rename failed on server');
 
     const dialog = screen.getByRole('dialog', { name: 'Edit Employee' });
     dialog.dispatchEvent(new Event('cancel', { cancelable: true }));

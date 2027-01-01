@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AppSettings, Employee } from '@/types';
 import type { ReadOptions } from '@/lib/sheetsApi';
+import { SheetsApiError } from '@/lib/resilientFetch';
 import { LOCALSTORAGE_SHEET_ID_KEY, LOCALSTORAGE_SHEET_ID_PREFIX } from '@/lib/constants';
 
 const mockReadAppPrefs = vi.fn();
@@ -108,7 +109,7 @@ describe('SheetContext batched bootstrap, single-layer retries, cancellation, an
   it('issues at most one loadSheetBootstrap call per load with no outer 3x retry loop', async () => {
     mockReadAppPrefs.mockResolvedValue({ prefs: { sheetId: 'sheet-1' }, fileId: 'pref-1' });
     mockLoadSheetBootstrap.mockRejectedValue(
-      new Error('Google Sheets is temporarily unavailable.'),
+      new SheetsApiError(503, 'Google Sheets is temporarily unavailable.'),
     );
 
     render(
@@ -300,7 +301,7 @@ describe('SheetContext batched bootstrap, single-layer retries, cancellation, an
       prefs: { sheetId: 'flaky-sheet' },
     });
     mockLoadSheetBootstrap
-      .mockRejectedValueOnce(new Error('Temporary outage'))
+      .mockRejectedValueOnce(new SheetsApiError(503, 'Temporary outage'))
       .mockResolvedValueOnce({ settings: SETTINGS, employees: EMPLOYEES });
 
     let latestCtx!: ReturnType<typeof useSheet>;
@@ -317,7 +318,7 @@ describe('SheetContext batched bootstrap, single-layer retries, cancellation, an
     await waitFor(() => {
       expect(screen.getByTestId('status').textContent).toBe('error');
     });
-    expect(screen.getByTestId('error').textContent).toContain('Temporary outage');
+    expect(screen.getByTestId('error').textContent).toContain('temporarily unavailable');
 
     await act(async () => {
       await latestCtx.retry();
@@ -335,7 +336,9 @@ describe('SheetContext batched bootstrap, single-layer retries, cancellation, an
       prefs: { sheetId: 'sheet-1' },
     });
     mockLoadSheetBootstrap.mockResolvedValue({ settings: SETTINGS, employees: [] });
-    mockCreateTimesheetSpreadsheet.mockRejectedValueOnce(new Error('Drive quota exceeded'));
+    mockCreateTimesheetSpreadsheet.mockRejectedValueOnce(
+      new SheetsApiError(429, 'Drive quota exceeded'),
+    );
 
     let latestCtx!: ReturnType<typeof useSheet>;
     render(
@@ -357,6 +360,8 @@ describe('SheetContext batched bootstrap, single-layer retries, cancellation, an
     });
 
     expect(screen.getByTestId('status').textContent).toBe('error');
-    expect(screen.getByTestId('error').textContent).toBe('Drive quota exceeded');
+    expect(screen.getByTestId('error').textContent).toContain(
+      'Google is temporarily limiting requests',
+    );
   });
 });
