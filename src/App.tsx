@@ -3,6 +3,7 @@ import { Routes, Route, Navigate } from 'react-router';
 import { Toaster } from 'sonner';
 import { useAuth } from './contexts/AuthContext';
 import { AppShell } from './components/layout/AppShell';
+import { RouteErrorBoundary } from './components/ui/ErrorBoundary';
 import { hasPendingEntryWrites } from './lib/entryDraftStore';
 
 const LoginPage = lazy(() =>
@@ -111,40 +112,39 @@ export function App(): JSX.Element {
   const isInPlaceReauth =
     status === 'reauth-required' || (status === 'signing-in' && email !== null);
 
-  if (status !== 'signed-in' && !isInPlaceReauth) {
-    return (
-      <>
-        <Suspense fallback={fullScreenLoadingFallback}>
-          <LoginPage />
-        </Suspense>
-        <Toaster position="top-right" richColors closeButton />
-      </>
-    );
-  }
-
   return (
     <>
-      <AppShell key={accountGeneration}>
-        {isInPlaceReauth ? (
-          <ReauthBanner
-            email={email}
-            isSigningIn={status === 'signing-in'}
-            error={error}
-            onSignIn={signIn}
-            onCancel={cancelSignIn}
-            onSignOut={signOut}
-          />
-        ) : null}
-        <Suspense fallback={routeLoadingFallback}>
-          <Routes>
-            <Route path="/" element={<DashboardPage />} />
-            <Route path="/entry" element={<EntryPage />} />
-            <Route path="/settings" element={<SettingsPage />} />
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
-        </Suspense>
-      </AppShell>
-      <Toaster position="top-right" richColors closeButton />
+      {status !== 'signed-in' && !isInPlaceReauth ? (
+        <RouteErrorBoundary>
+          <Suspense fallback={fullScreenLoadingFallback}>
+            <LoginPage />
+          </Suspense>
+        </RouteErrorBoundary>
+      ) : (
+        <AppShell key={accountGeneration}>
+          {isInPlaceReauth ? (
+            <ReauthBanner
+              email={email}
+              isSigningIn={status === 'signing-in'}
+              error={error}
+              onSignIn={signIn}
+              onCancel={cancelSignIn}
+              onSignOut={signOut}
+            />
+          ) : null}
+          <RouteErrorBoundary>
+            <Suspense fallback={routeLoadingFallback}>
+              <Routes>
+                <Route path="/" element={<DashboardPage />} />
+                <Route path="/entry" element={<EntryPage />} />
+                <Route path="/settings" element={<SettingsPage />} />
+                <Route path="*" element={<Navigate to="/" replace />} />
+              </Routes>
+            </Suspense>
+          </RouteErrorBoundary>
+        </AppShell>
+      )}
+      <Toaster position="top-right" theme="system" richColors closeButton />
     </>
   );
 }

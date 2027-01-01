@@ -19,6 +19,7 @@ import {
 } from '@/lib/constants';
 import { bindEntryDraftSession, resetEntryDraftStore } from '@/lib/entryDraftStore';
 import { fetchUserInfo } from '@/lib/sheetsApi';
+import { SESSION_EXPIRED_MESSAGE, translateError } from '@/lib/errorMessages';
 
 export type AuthStatus =
   | 'bootstrapping'
@@ -392,10 +393,10 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
       } catch (err) {
         if (signInAttemptIdRef.current !== attemptId) return;
         activeSignInAttemptRef.current = null;
+        const message = translateError(err, 'auth');
         setState((prev) => {
           // If cancelSignIn or signOut already left signing-in, keep that state.
           if (prev.status !== 'signing-in') return prev;
-          const message = err instanceof Error ? err.message : String(err);
           if (emailRef.current) {
             return {
               status: 'reauth-required',
@@ -503,6 +504,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
           signInAttemptIdRef.current !== startSignInAttempt ||
           accountGenerationRef.current !== startGeneration;
         if (!isSupersededBySignIn) {
+          translateError(err, 'auth');
           tokenRef.current = null;
           tokenExpiresAtRef.current = null;
           clearStoredSession();
@@ -525,7 +527,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
               status: 'signed-out',
               email: null,
               expiresAt: null,
-              error: 'Your session expired. Please sign in again.',
+              error: SESSION_EXPIRED_MESSAGE,
               accountGeneration: accountGenerationRef.current,
             };
           });

@@ -1,20 +1,24 @@
-import { useEffect, useRef, useState, type JSX } from 'react';
+import { useEffect, useState, type JSX } from 'react';
 import { toast } from 'sonner';
-import { FileSpreadsheet, ExternalLink, Plus } from 'lucide-react';
+import { Check, Copy, FileSpreadsheet, ExternalLink, Plus } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
 import { useSheet } from '@/contexts/SheetContext';
 import { isAccountSwitchedError, useSheetRunner } from '@/hooks/useSheetData';
+import { useCreateEmployee } from '@/hooks/useCreateEmployee';
 import { AddEmployeeModal } from '@/components/ui/AddEmployeeModal';
+import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { EditEmployeeModal } from '@/components/ui/EditEmployeeModal';
 import { SettingsPanel } from '@/components/ui/SettingsPanel';
 import {
-  createEmployeeTab,
   initOrRebuildDashboardTab,
+  parseSheetId,
   renameEmployee,
   updateConfigOrder,
   updateEmployee,
 } from '@/lib/sheetsApi';
-import type { Employee } from '@/types';
+import { translateError } from '@/lib/errorMessages';
+import { UI_COPY } from '@/lib/uiCopy';
+import type { DisplayMode, Employee } from '@/types';
 
 const COMMON_TIMEZONES = [
   'America/Toronto',
@@ -33,7 +37,8 @@ const COMMON_TIMEZONES = [
 export function SettingsPage(): JSX.Element {
   const {
     sheetId,
-    setSheetId,
+    validateAndSetSheetId,
+    status: sheetStatus,
     settings,
     setTimezone,
     setDisplayMode,
@@ -43,21 +48,26 @@ export function SettingsPage(): JSX.Element {
   } = useSheet();
   const { email } = useAuth();
   const run = useSheetRunner();
+  const handleCreateEmployee = useCreateEmployee();
 
   const [sheetIdDraft, setSheetIdDraft] = useState(sheetId);
-  const prevSheetIdRef = useRef(sheetId);
-  useEffect(() => {
-    if (prevSheetIdRef.current !== sheetId) {
-      prevSheetIdRef.current = sheetId;
-      setSheetIdDraft(sheetId);
-    }
-  }, [sheetId]);
+  const [validatingSheet, setValidatingSheet] = useState(false);
+  const [sheetSwitchError, setSheetSwitchError] = useState<string | null>(null);
   const [savingTz, setSavingTz] = useState(false);
+  const [savingDisplayMode, setSavingDisplayMode] = useState(false);
+  const [togglingTabs, setTogglingTabs] = useState<Set<string>>(() => new Set());
   const [addOpen, setAddOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [editingEmployee, setEditingEmployee] = useState<Employee | null>(null);
   const [dashboardBusy, setDashboardBusy] = useState(false);
   const [creatingSheet, setCreatingSheet] = useState(false);
+  const [createSheetConfirmOpen, setCreateSheetConfirmOpen] = useState(false);
+  const [copiedSheetId, setCopiedSheetId] = useState(false);
+
+  useEffect(() => {
+    setSheetIdDraft(sheetId);
+    setSheetSwitchError(null);
+  }, [sheetId]);
 
   const syncDashboardTab = async (activeList: readonly Employee[]): Promise<void> => {
     try {
@@ -65,31 +75,24 @@ export function SettingsPage(): JSX.Element {
     } catch (err) {
       if (isAccountSwitchedError(err)) return;
       toast.warning(
-        `Dashboard sync failed (employees saved): ${err instanceof Error ? err.message : String(err)}`,
+        `Employees were saved, but the summary sheet couldn't be updated. ${translateError(err, 'sheet')}`,
       );
     }
   };
 
-  const handleCreateEmployee = async ({
-    displayName,
-    tabName,
-  }: {
-    displayName: string;
-    tabName: string;
-  }): Promise<void> => {
-    const nextSort = employees.length > 0
-      ? Math.max(...employees.map((e) => e.sortOrder)) + 1
-      : 1;
-    await run((t) => createEmployeeTab(sheetId, tabName, displayName, t, nextSort));
-    toast.success(`Added ${displayName}`);
-    await refreshEmployees();
-    await syncDashboardTab([...employees.filter((e) => e.active), {
-      tabName,
-      displayName,
-      active: true,
-      color: '',
-      sortOrder: nextSort,
-    }]);
+  const handleUseSheet = async (): Promise<void> => {
+    setSheetSwitchError(null);
+    setValidatingSheet(true);
+    try {
+      const nextId = await validateAndSetSheetId(sheetIdDraft);
+      setSheetIdDraft(nextId);
+      toast.success('Connected to Google Sheet.');
+    } catch (err) {
+      if (isAccountSwitchedError(err)) return;
+      setSheetSwitchError(translateError(err, 'sheet'));
+    } finally {
+      setValidatingSheet(false);
+    }
   };
 
   const handleEditEmployee = (emp: Employee): void => {
@@ -113,31 +116,51 @@ export function SettingsPage(): JSX.Element {
   };
 
   const handleReorder = async (orderedTabNames: string[]): Promise<void> => {
-    await run((t) => updateConfigOrder(sheetId, orderedTabNames, t));
-    await refreshEmployees();
-    await syncDashboardTab(
-      orderedTabNames
-        .map((tab, i) => {
-          const found = employees.find((e) => e.tabName === tab);
-          if (!found) return null;
-          return { ...found, sortOrder: i + 1 };
-        })
-        .filter((e): e is Employee => e !== null && e.active),
-    );
+    try {
+      await run((t) => updateConfigOrder(sheetId, orderedTabNames, t));
+      await refreshEmployees();
+      await syncDashboardTab(
+        orderedTabNames
+          .map((tab, i) => {
+            const found = employees.find((e) => e.tabName === tab);
+            if (!found) return null;
+            return { ...found, sortOrder: i + 1 };
+          })
+          .filter((e): e is Employee => e !== null && e.active),
+      );
+    } catch (err) {
+      toast.error(translateError(err, 'sheet'));
+    }
   };
 
   const handleToggleActive = async (tabName: string, nextActive: boolean): Promise<void> => {
     const target = employees.find((e) => e.tabName === tabName);
-    if (!target) return;
+    if (!target || togglingTabs.has(tabName)) return;
     const updated: Employee = { ...target, active: nextActive };
-    await run((t) => updateEmployee(sheetId, updated, t));
-    toast.success(nextActive ? `${target.displayName} active` : `${target.displayName} hidden`);
-    await refreshEmployees();
-    await syncDashboardTab(
-      employees
-        .map((e) => (e.tabName === tabName ? updated : e))
-        .filter((e) => e.active),
-    );
+    setTogglingTabs((prev) => {
+      const next = new Set(prev);
+      next.add(tabName);
+      return next;
+    });
+    try {
+      await run((t) => updateEmployee(sheetId, updated, t));
+      toast.success(nextActive ? `${target.displayName} active` : `${target.displayName} hidden`);
+      await refreshEmployees();
+      await syncDashboardTab(
+        employees
+          .map((e) => (e.tabName === tabName ? updated : e))
+          .filter((e) => e.active),
+      );
+    } catch (err) {
+      if (isAccountSwitchedError(err)) return;
+      toast.error(translateError(err, 'sheet'));
+    } finally {
+      setTogglingTabs((prev) => {
+        const next = new Set(prev);
+        next.delete(tabName);
+        return next;
+      });
+    }
   };
 
   const handleTimezoneChange = async (tz: string): Promise<void> => {
@@ -145,8 +168,25 @@ export function SettingsPage(): JSX.Element {
     try {
       await setTimezone(tz);
       toast.success(`Timezone set to ${tz}`);
+    } catch (err) {
+      if (isAccountSwitchedError(err)) return;
+      toast.error(translateError(err, 'sheet'));
     } finally {
       setSavingTz(false);
+    }
+  };
+
+  const handleDisplayModeChange = async (mode: DisplayMode): Promise<void> => {
+    if (savingDisplayMode || mode === settings.displayMode) return;
+    setSavingDisplayMode(true);
+    try {
+      await setDisplayMode(mode);
+      toast.success(`Time display set to ${mode}`);
+    } catch (err) {
+      if (isAccountSwitchedError(err)) return;
+      toast.error(translateError(err, 'sheet'));
+    } finally {
+      setSavingDisplayMode(false);
     }
   };
 
@@ -154,21 +194,35 @@ export function SettingsPage(): JSX.Element {
     setDashboardBusy(true);
     try {
       await run((t) => initOrRebuildDashboardTab(sheetId, employees.filter((e) => e.active), t));
-      toast.success('Dashboard tab initialized in the Google Sheet.');
+      toast.success(UI_COPY.syncSummary.successToast);
     } catch (err) {
       if (isAccountSwitchedError(err)) return;
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(translateError(err, 'sheet'));
     } finally {
       setDashboardBusy(false);
     }
   };
 
-  const handleCreateNewSheet = async (): Promise<void> => {
-    if (
-      !window.confirm(
-        `This will create a brand-new Google Sheet in ${email}'s Drive and switch the app to use it. Your current sheet stays untouched — you can always paste its ID back below to return to it. Continue?`,
-      )
-    ) return;
+  const handleCreateNewSheet = (): void => {
+    setCopiedSheetId(false);
+    setCreateSheetConfirmOpen(true);
+  };
+
+  const handleCopyCurrentSheetId = async (): Promise<void> => {
+    if (!sheetId) return;
+    try {
+      await navigator.clipboard.writeText(sheetId);
+      setCopiedSheetId(true);
+      toast.success('Current sheet ID copied to clipboard.');
+    } catch (err) {
+      toast.error(
+        `Couldn't copy sheet ID: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  };
+
+  const handleConfirmCreateNewSheet = async (): Promise<void> => {
+    setCreateSheetConfirmOpen(false);
     setCreatingSheet(true);
     try {
       const newId = await createNewSheetForUser();
@@ -176,18 +230,18 @@ export function SettingsPage(): JSX.Element {
       toast.success('New sheet created and now active.');
     } catch (err) {
       if (isAccountSwitchedError(err)) return;
-      toast.error(err instanceof Error ? err.message : String(err));
+      toast.error(translateError(err, 'sheet'));
     } finally {
       setCreatingSheet(false);
     }
   };
 
   return (
-    <section className="p-6 max-w-3xl space-y-8">
+    <section className="max-w-3xl space-y-8">
       <header>
         <h2 className="text-xl font-semibold">Settings</h2>
         <p className="text-muted text-sm">
-          Employees, Google Sheet wiring, and per-app preferences.
+          Manage employees, your connected Google Sheet, and display preferences.
         </p>
       </header>
 
@@ -199,15 +253,17 @@ export function SettingsPage(): JSX.Element {
           onToggleActive={handleToggleActive}
           onAddEmployee={() => setAddOpen(true)}
           onEditEmployee={handleEditEmployee}
+          busyTabs={togglingTabs}
         />
       </div>
 
-      {/* Google Sheet wiring */}
+      {/* Google Sheet */}
       <div className="rounded-xl border border-border bg-surface p-5 space-y-4">
         <div>
           <h3 className="font-medium">Google Sheet</h3>
           <p className="text-xs text-muted">
-            Each signed-in account has its own sheet. Switch sheets by pasting a different ID or create a fresh one.
+            Your selected Google Sheet syncs automatically across devices using your Google Drive.
+            Switch sheets by pasting a Google Sheets URL or sheet ID, or create a new one.
           </p>
         </div>
 
@@ -233,38 +289,60 @@ export function SettingsPage(): JSX.Element {
 
         <div className="space-y-2">
           <label className="text-sm font-medium" htmlFor="sheet-id">
-            Switch to a different sheet (paste ID)
+            Switch to a different sheet (paste URL or ID)
           </label>
           <div className="flex gap-2">
             <input
               id="sheet-id"
               type="text"
               value={sheetIdDraft}
-              onChange={(e) => setSheetIdDraft(e.target.value)}
+              onChange={(e) => {
+                setSheetIdDraft(e.target.value);
+                if (sheetSwitchError) setSheetSwitchError(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  if (!validatingSheet && sheetIdDraft.trim()) {
+                    void handleUseSheet();
+                  }
+                }
+              }}
               className="flex-1 rounded-md border border-border bg-surface-2 px-3 py-2 font-mono text-sm"
-              placeholder="opaque ID from the sheet URL"
+              placeholder="Google Sheets URL or sheet ID"
+              aria-invalid={sheetSwitchError ? 'true' : 'false'}
             />
             <button
               type="button"
-              onClick={() => setSheetId(sheetIdDraft.trim())}
-              disabled={!sheetIdDraft.trim() || sheetIdDraft.trim() === sheetId}
-              className="rounded-md bg-primary text-primary-fg px-4 py-2 text-sm font-medium disabled:opacity-50"
+              onClick={() => void handleUseSheet()}
+              disabled={
+                validatingSheet ||
+                !sheetIdDraft.trim() ||
+                (parseSheetId(sheetIdDraft) === sheetId && sheetStatus !== 'error')
+              }
+              className="rounded-md bg-primary text-primary-fg px-4 py-2 text-sm font-medium hover:opacity-95 disabled:opacity-50 transition-opacity"
             >
-              Use this sheet
+              {validatingSheet ? 'Checking…' : 'Use this sheet'}
             </button>
           </div>
+          {sheetSwitchError ? (
+            <p role="alert" className="text-xs text-danger">
+              {sheetSwitchError}
+            </p>
+          ) : null}
           <p className="text-xs text-muted">
-            The sheet must already be accessible by {email ?? 'the signed-in account'}.
-            Stored per-account in localStorage.
+            Paste a full Google Sheets URL or sheet ID shared with{' '}
+            {email ?? 'your Google account'}. Access is verified before saving, and your selection
+            syncs across devices through your Google Drive.
           </p>
         </div>
 
         <div className="flex flex-wrap gap-2 pt-1">
           <button
             type="button"
-            onClick={() => void handleCreateNewSheet()}
+            onClick={handleCreateNewSheet}
             disabled={creatingSheet}
-            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface-2 px-3 py-1.5 text-sm hover:bg-border disabled:opacity-60"
+            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface-2 px-3 py-2 text-sm hover:bg-border disabled:opacity-60"
           >
             <Plus className="w-4 h-4" aria-hidden />
             <span>{creatingSheet ? 'Creating…' : 'Create a new sheet in my Drive'}</span>
@@ -273,10 +351,11 @@ export function SettingsPage(): JSX.Element {
             type="button"
             onClick={() => void handleInitDashboard()}
             disabled={dashboardBusy}
-            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface-2 px-3 py-1.5 text-sm hover:bg-border disabled:opacity-60"
+            title={UI_COPY.syncSummary.tooltip}
+            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface-2 px-3 py-2 text-sm hover:bg-border disabled:opacity-60"
           >
             <FileSpreadsheet className="w-4 h-4" aria-hidden />
-            <span>{dashboardBusy ? 'Building…' : 'Initialize / rebuild Dashboard tab'}</span>
+            <span>{dashboardBusy ? UI_COPY.syncSummary.busyLabel : UI_COPY.syncSummary.label}</span>
           </button>
         </div>
       </div>
@@ -306,20 +385,27 @@ export function SettingsPage(): JSX.Element {
             ) : null}
           </select>
           <p className="text-xs text-muted">
-            Determines what counts as &ldquo;today&rdquo; for default day selection. Stored in
-            the <code>_Settings</code> tab of the sheet so it syncs across devices.
+            Determines what counts as &ldquo;today&rdquo; for default day selection. Saved in your
+            connected Google Sheet so it stays in sync across devices.
           </p>
         </div>
 
         <div className="space-y-2">
-          <label className="text-sm font-medium">Time display</label>
-          <div className="inline-flex rounded-md border border-border overflow-hidden" role="group">
+          <span id="time-display-label" className="block text-sm font-medium">
+            Time display
+          </span>
+          <div
+            className="inline-flex rounded-md border border-border overflow-hidden"
+            role="group"
+            aria-labelledby="time-display-label"
+          >
             {(['24h', '12h'] as const).map((mode) => (
               <button
                 key={mode}
                 type="button"
-                onClick={() => void setDisplayMode(mode)}
-                className={`px-4 py-2 text-sm ${
+                disabled={savingDisplayMode}
+                onClick={() => void handleDisplayModeChange(mode)}
+                className={`px-4 py-2 text-sm disabled:opacity-60 disabled:cursor-not-allowed ${
                   settings.displayMode === mode
                     ? 'bg-primary text-primary-fg'
                     : 'bg-surface-2 text-fg hover:bg-border'
@@ -331,7 +417,7 @@ export function SettingsPage(): JSX.Element {
             ))}
           </div>
           <p className="text-xs text-muted">
-            Storage is always 24h — this toggle only changes how times render in the UI.
+            Only changes how times are displayed in the app.
           </p>
         </div>
       </div>
@@ -353,6 +439,42 @@ export function SettingsPage(): JSX.Element {
         onSave={handleSaveEmployee}
         existing={employees}
       />
+
+      <ConfirmDialog
+        open={createSheetConfirmOpen}
+        title="Create a new Google Sheet?"
+        description={`This will create a brand-new Google Sheet in ${email ?? 'your'}'s Drive and switch the app to use it. Your current sheet stays untouched — you can paste its ID back into Settings at any time to return to it.`}
+        confirmLabel="Create new sheet"
+        confirmBusy={creatingSheet}
+        onConfirm={() => void handleConfirmCreateNewSheet()}
+        onCancel={() => setCreateSheetConfirmOpen(false)}
+      >
+        {sheetId ? (
+          <div className="rounded-md border border-border bg-surface-2 p-3 space-y-1.5">
+            <p className="text-xs text-muted">Current sheet ID</p>
+            <div className="flex items-center justify-between gap-2">
+              <code className="font-mono text-xs truncate">{sheetId}</code>
+              <button
+                type="button"
+                onClick={() => void handleCopyCurrentSheetId()}
+                className="inline-flex items-center gap-1 rounded-md border border-border bg-surface px-2.5 py-1 text-xs font-medium hover:bg-border shrink-0"
+              >
+                {copiedSheetId ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-success" aria-hidden />
+                    <span>Copied</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" aria-hidden />
+                    <span>Copy ID</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        ) : null}
+      </ConfirmDialog>
     </section>
   );
 }

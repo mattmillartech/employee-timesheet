@@ -23,21 +23,31 @@ import {
 import {
   clearReadCache,
   createTimesheetSpreadsheet,
-  ensureSettingsTab,
   getEmployees,
   invalidateSheetIdCache,
+  loadSheetBootstrap,
+  parseSheetId,
+  verifySheetAccess,
   writeAppSetting,
 } from '@/lib/sheetsApi';
 import { listAppTimesheets, readAppPrefs, writeAppPrefs } from '@/lib/driveApi';
+import { translateError, UserFacingError } from '@/lib/errorMessages';
+import type { RetryInfo } from '@/lib/resilientFetch';
 import type { AppSettings, DisplayMode, Employee } from '@/types';
 
-type Status = 'idle' | 'loading' | 'provisioning' | 'ready' | 'error';
+export type SheetStatus = 'idle' | 'loading' | 'provisioning' | 'ready' | 'error';
 
-type SheetContextValue = {
+export type SheetContextValue = {
   sheetId: string;
   setSheetId: (id: string) => void;
-  status: Status;
+  validateAndSetSheetId: (rawInput: string) => Promise<string>;
+  status: SheetStatus;
   error: string | null;
+  retryStatus: RetryInfo | null;
+  cancelLoad: () => void;
+  retryLoad: () => Promise<void>;
+  /** Alias for retryLoad kept for callers using SheetStateGate's retry contract. */
+  retry: () => Promise<void>;
   employees: Employee[];
   activeEmployees: Employee[];
   refreshEmployees: () => Promise<void>;
@@ -96,8 +106,10 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
   const run = useSheetRunner();
 
   const [sheetId, setSheetIdState] = useState<string>(() => resolveLocalFallback(null));
-  const [status, setStatus] = useState<Status>('idle');
+  const [status, setStatus] = useState<SheetStatus>('idle');
   const [error, setError] = useState<string | null>(null);
+  const [retryStatus, setRetryStatus] = useState<RetryInfo | null>(null);
+  const [bootstrapAttempt, setBootstrapAttempt] = useState(0);
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [settings, setSettings] = useState<AppSettings>({
     timezone: DEFAULT_TIMEZONE,
@@ -128,6 +140,9 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
   // Tracks the most recently requested (sheetId, generation) so a slower load
   // for an older sheet or account cannot overwrite state for a newer one.
   const latestRequestedRef = useRef<{ sheetId: string; generation: number } | null>(null);
+  // Active AbortControllers for sheet data loads and account bootstrap reads.
+  const loadControllerRef = useRef<AbortController | null>(null);
+  const bootstrapControllerRef = useRef<AbortController | null>(null);
 
   const setSheetId = useCallback(
     (id: string) => {
@@ -167,10 +182,13 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
   const loadAllFor = useCallback(async (id: string): Promise<void> => {
     const forGeneration = accountGeneration;
     if (!id) {
+      loadControllerRef.current?.abort();
+      loadControllerRef.current = null;
       latestRequestedRef.current = null;
       loadedRef.current = null;
+      setRetryStatus(null);
       setStatus('error');
-      setError('No sheet ID configured.');
+      setError('No Google Sheet is connected yet. Open Settings to connect or create one.');
       return;
     }
     if (
@@ -187,45 +205,50 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
       return inFlightLoadRef.current.promise;
     }
 
+    loadControllerRef.current?.abort();
+    const controller = new AbortController();
+    loadControllerRef.current = controller;
+
     latestRequestedRef.current = { sheetId: id, generation: forGeneration };
     loadedRef.current = null;
     setStatus('loading');
     setError(null);
+    setRetryStatus(null);
 
     const isCurrent = (): boolean =>
+      !controller.signal.aborted &&
       getAccountGeneration() === forGeneration &&
       latestRequestedRef.current?.sheetId === id &&
       latestRequestedRef.current?.generation === forGeneration;
 
-    const loadPromise = (async () => {
-      // Retry transient failures (cold sidecar, Google token not yet warm on
-      // first paint, Sheets API hiccup) before surfacing an error. These
-      // transients — not a hard failure — are what made the dashboard load
-      // empty / stick on "Waiting on sheet data" until a manual refresh (#1).
-      let lastErr: unknown = null;
-      for (let attempt = 0; attempt < 3; attempt += 1) {
-        if (!isCurrent()) return;
-        try {
-          const appSettings = await run((t) => ensureSettingsTab(id, t));
-          if (!isCurrent()) return;
-          const list = await run((t) => getEmployees(id, t));
-          if (!isCurrent()) return;
-          setSettings(appSettings);
-          setEmployees(list);
-          loadedRef.current = id;
-          loadedEmailRef.current = emailRef.current;
-          setStatus('ready');
-          return;
-        } catch (err) {
-          if (isAccountSwitchedError(err) || !isCurrent()) return;
-          lastErr = err;
-          await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
-        }
+    const handleRetry = (info: RetryInfo): void => {
+      if (isCurrent()) {
+        setRetryStatus(info);
       }
-      if (!isCurrent()) return;
-      setStatus('error');
-      setError(lastErr instanceof Error ? lastErr.message : String(lastErr));
+    };
+
+    const loadPromise = (async () => {
+      try {
+        const { settings: appSettings, employees: list } = await run((t) =>
+          loadSheetBootstrap(id, t, { signal: controller.signal, onRetry: handleRetry }),
+        );
+        if (!isCurrent()) return;
+        setSettings(appSettings);
+        setEmployees(list);
+        loadedRef.current = id;
+        loadedEmailRef.current = emailRef.current;
+        setRetryStatus(null);
+        setStatus('ready');
+      } catch (err) {
+        if (isAccountSwitchedError(err) || !isCurrent()) return;
+        setRetryStatus(null);
+        setStatus('error');
+        setError(translateError(err, 'sheet'));
+      }
     })().finally(() => {
+      if (loadControllerRef.current === controller) {
+        loadControllerRef.current = null;
+      }
       if (inFlightLoadRef.current?.promise === loadPromise) {
         inFlightLoadRef.current = null;
       }
@@ -237,24 +260,94 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
 
   const loadAll = useCallback((): Promise<void> => loadAllFor(sheetId), [loadAllFor, sheetId]);
 
+  const cancelLoad = useCallback((): void => {
+    bootstrapControllerRef.current?.abort();
+    bootstrapControllerRef.current = null;
+    loadControllerRef.current?.abort();
+    loadControllerRef.current = null;
+    inFlightLoadRef.current = null;
+    setRetryStatus(null);
+    setStatus('error');
+    setError('Loading was cancelled.');
+  }, []);
+
+  const retryLoad = useCallback(async (): Promise<void> => {
+    if (authStatus !== 'signed-in') return;
+    setRetryStatus(null);
+    setError(null);
+    if (!sheetId) {
+      loadedRef.current = null;
+      setBootstrapAttempt((n) => n + 1);
+      return;
+    }
+    loadedRef.current = null;
+    await loadAllFor(sheetId);
+  }, [authStatus, loadAllFor, sheetId]);
+
+  const validateAndSetSheetId = useCallback(
+    async (rawInput: string): Promise<string> => {
+      const parsed = parseSheetId(rawInput);
+      if (!parsed) {
+        throw new UserFacingError('Enter a valid Google Sheets URL or sheet ID.');
+      }
+      const forGeneration = accountGeneration;
+      await run((t) => verifySheetAccess(parsed, t));
+      if (getAccountGeneration() !== forGeneration) {
+        return parsed;
+      }
+      loadedRef.current = null;
+      resolvedGenerationRef.current = forGeneration;
+      setSheetId(parsed);
+      if (parsed === sheetId) {
+        void loadAllFor(parsed);
+      }
+      return parsed;
+    },
+    [accountGeneration, getAccountGeneration, loadAllFor, run, setSheetId, sheetId],
+  );
+
   const provisionNewSheet = useCallback(async (): Promise<string> => {
     if (!email) throw new Error('No signed-in user — cannot provision a sheet.');
+    const forGeneration = accountGeneration;
     setStatus('provisioning');
     setError(null);
-    const title = `${DEFAULT_NEW_SHEET_TITLE} — ${email}`;
-    const newId = await run((t) => createTimesheetSpreadsheet(title, t));
-    persistSheetIdForUser(email, newId);
-    setSheetIdState(newId);
-    return newId;
-  }, [email, run]);
+    try {
+      const title = `${DEFAULT_NEW_SHEET_TITLE} — ${email}`;
+      const newId = await run((t) => createTimesheetSpreadsheet(title, t));
+      if (getAccountGeneration() !== forGeneration) return newId;
+      resolvedGenerationRef.current = forGeneration;
+      persistSheetIdForUser(email, newId);
+      setSheetIdState(newId);
+      return newId;
+    } catch (err) {
+      if (isAccountSwitchedError(err) || getAccountGeneration() !== forGeneration) {
+        throw err;
+      }
+      setStatus('error');
+      setError(translateError(err, 'sheet'));
+      throw err;
+    }
+  }, [accountGeneration, email, getAccountGeneration, run]);
 
   const createNewSheetForUser = useCallback(async (): Promise<string> => {
+    const forGeneration = accountGeneration;
     const newId = await provisionNewSheet();
+    if (getAccountGeneration() !== forGeneration) return newId;
+    void run((t) => writeAppPrefs(t, { sheetId: newId }, prefsFileIdRef.current ?? undefined))
+      .then((fileId) => {
+        if (getAccountGeneration() === forGeneration) {
+          prefsFileIdRef.current = fileId;
+        }
+      })
+      .catch((err) => {
+        if (isAccountSwitchedError(err)) return;
+        console.warn('[sheet-context] writeAppPrefs after createNewSheet failed', err);
+      });
     // Immediately trigger loadAll for the new sheet.
     // (loadAll depends on sheetId state — the setSheetIdState above will
     // trigger a re-render whose effect runs loadAll; we return early.)
     return newId;
-  }, [provisionNewSheet]);
+  }, [accountGeneration, getAccountGeneration, provisionNewSheet, run]);
 
   // On sign-in, resolve the sheet id for the current account. Drive prefs
   // are authoritative — the same file lives in the user's Drive and is
@@ -282,10 +375,15 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
     }
 
     if (authStatus !== 'signed-in') {
+      bootstrapControllerRef.current?.abort();
+      bootstrapControllerRef.current = null;
+      loadControllerRef.current?.abort();
+      loadControllerRef.current = null;
       clearReadCache();
       invalidateSheetIdCache();
       setStatus('idle');
       setError(null);
+      setRetryStatus(null);
       setEmployees([]);
       setSettings({
         timezone: DEFAULT_TIMEZONE,
@@ -317,8 +415,13 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
       (loadedEmailRef.current !== null && loadedEmailRef.current !== normalizedEmail) ||
       (resolvedGenerationRef.current !== null && resolvedGenerationRef.current !== forGeneration);
     if (isAccountSwitch) {
+      bootstrapControllerRef.current?.abort();
+      bootstrapControllerRef.current = null;
+      loadControllerRef.current?.abort();
+      loadControllerRef.current = null;
       clearReadCache();
       invalidateSheetIdCache();
+      setRetryStatus(null);
       setEmployees([]);
       setSettings({
         timezone: DEFAULT_TIMEZONE,
@@ -333,12 +436,20 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
       latestRequestedRef.current = null;
     }
     let cancelled = false;
+    const bootstrapController = new AbortController();
+    bootstrapControllerRef.current = bootstrapController;
     const isStillActive = (): boolean =>
-      !cancelled && getAccountGeneration() === forGeneration;
+      !cancelled && !bootstrapController.signal.aborted && getAccountGeneration() === forGeneration;
+    const handleBootstrapRetry = (info: RetryInfo): void => {
+      if (isStillActive()) {
+        setRetryStatus(info);
+      }
+    };
     void (async () => {
       if (loadedRef.current === null) {
         setStatus('loading');
         setError(null);
+        setRetryStatus(null);
       }
       try {
         // (1) Drive prefs — authoritative source of truth across devices.
@@ -351,13 +462,19 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
         let prefsResult: Awaited<ReturnType<typeof readAppPrefs>> = null;
         let prefsError: unknown = null;
         try {
-          prefsResult = await run((t) => readAppPrefs(t));
+          prefsResult = await run((t) =>
+            readAppPrefs(t, {
+              signal: bootstrapController.signal,
+              onRetry: handleBootstrapRetry,
+            }),
+          );
         } catch (err) {
           if (isAccountSwitchedError(err) || !isStillActive()) return;
           prefsError = err;
           console.warn('[sheet-context] readAppPrefs failed; using local fallback', err);
         }
         if (!isStillActive()) return;
+        setRetryStatus(null);
         if (prefsResult?.prefs.sheetId) {
           prefsFileIdRef.current = prefsResult.fileId;
           resolvedGenerationRef.current = forGeneration;
@@ -408,8 +525,14 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
 
         // (3) Drive search for app-created sheets.
         setStatus('provisioning');
-        const discovered = await run((t) => listAppTimesheets(t));
+        const discovered = await run((t) =>
+          listAppTimesheets(t, {
+            signal: bootstrapController.signal,
+            onRetry: handleBootstrapRetry,
+          }),
+        );
         if (!isStillActive()) return;
+        setRetryStatus(null);
         if (discovered.length > 0) {
           const chosen = discovered[0];
           if (!chosen) throw new Error('Drive search returned an empty entry');
@@ -443,29 +566,39 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
         }
       } catch (err) {
         if (isAccountSwitchedError(err) || !isStillActive()) return;
+        setRetryStatus(null);
         setStatus('error');
-        setError(
-          err instanceof Error
-            ? `Couldn't find or create a sheet: ${err.message}`
-            : String(err),
-        );
+        setError(translateError(err, 'sheet'));
       }
     })();
     return () => {
       cancelled = true;
+      bootstrapController.abort();
+      if (bootstrapControllerRef.current === bootstrapController) {
+        bootstrapControllerRef.current = null;
+      }
+      loadControllerRef.current?.abort();
+      loadControllerRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authStatus, email, accountGeneration]);
+  }, [authStatus, email, accountGeneration, bootstrapAttempt]);
 
   // Re-run loadAll whenever sheetId changes while signed in.
   useEffect(() => {
     if (authStatus !== 'signed-in') return;
     if (!sheetId) return;
     if (resolvedGenerationRef.current !== accountGeneration) return;
-    // Skip if the bootstrap (or an explicit setSheetId) already loaded this
-    // exact sheet — avoids a redundant double-fetch. Still fires when the user
-    // switches to a different sheet (loadedRef !== sheetId).
-    if (loadedRef.current === sheetId && loadedEmailRef.current === emailRef.current) return;
+    // Skip if the bootstrap (or an explicit setSheetId) already loaded or
+    // attempted this exact sheet for the current account — avoids a redundant
+    // double-fetch when bootstrap's loadAllFor completes or fails before the
+    // sheetId commit. Still fires when the user switches to a different sheet.
+    if (
+      (loadedRef.current === sheetId && loadedEmailRef.current === emailRef.current) ||
+      (latestRequestedRef.current?.sheetId === sheetId &&
+        latestRequestedRef.current?.generation === accountGeneration)
+    ) {
+      return;
+    }
     void loadAll();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sheetId, authStatus, accountGeneration]);
@@ -492,8 +625,13 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
     () => ({
       sheetId,
       setSheetId,
+      validateAndSetSheetId,
       status,
       error,
+      retryStatus,
+      cancelLoad,
+      retryLoad,
+      retry: retryLoad,
       employees,
       activeEmployees,
       refreshEmployees,
@@ -507,8 +645,12 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
     [
       sheetId,
       setSheetId,
+      validateAndSetSheetId,
       status,
       error,
+      retryStatus,
+      cancelLoad,
+      retryLoad,
       employees,
       activeEmployees,
       refreshEmployees,

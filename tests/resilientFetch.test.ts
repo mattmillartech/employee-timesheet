@@ -1,11 +1,13 @@
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  isAbortError,
   parseRetryAfterMs,
   resilientFetch,
   SheetsApiError,
+  type RetryInfo,
 } from '@/lib/resilientFetch';
-import { listAppTimesheets, writeAppPrefs } from '@/lib/driveApi';
+import { listAppTimesheets, readAppPrefs, writeAppPrefs } from '@/lib/driveApi';
 
 const originalFetch = globalThis.fetch;
 
@@ -172,5 +174,159 @@ describe('resilientFetch', () => {
       },
     );
     assert.equal(calls, 2); // POST was attempted once, no retry
+  });
+
+  it('aborts immediately during backoff sleep without waiting for timer or issuing another fetch', async () => {
+    let attempts = 0;
+    const controller = new AbortController();
+
+    globalThis.fetch = (async () => {
+      attempts += 1;
+      return jsonResponse({ error: { message: 'Rate limited' } }, 429, { 'Retry-After': '10' });
+    }) as typeof fetch;
+
+    const startedAt = Date.now();
+    const promise = resilientFetch(
+      'https://sheets.googleapis.com/v4/spreadsheets/s1',
+      'tok',
+      { signal: controller.signal },
+      {
+        maxRetries: 3,
+        maxDelayMs: 10_000,
+        maxTotalRetryMs: 15_000,
+        onRetry: () => {
+          // Abort as soon as the retry backoff sleep is scheduled.
+          setTimeout(() => controller.abort(), 10);
+        },
+      },
+    );
+
+    await assert.rejects(
+      () => promise,
+      (err: unknown) => {
+        assert.equal(isAbortError(err), true);
+        return true;
+      },
+    );
+
+    const elapsedMs = Date.now() - startedAt;
+    assert.equal(attempts, 1);
+    assert.ok(elapsedMs < 1000, `Expected immediate abort during sleep, took ${elapsedMs}ms`);
+  });
+
+  it('fires onRetry with attempt, maxAttempts, delayMs, and reason on 429, 503, and timeout, and stops when maxRetries is exhausted', async () => {
+    const events: RetryInfo[] = [];
+    let attempt = 0;
+
+    globalThis.fetch = ((_input: string | URL, init?: RequestInit) => {
+      attempt += 1;
+      if (attempt === 1) {
+        return Promise.resolve(jsonResponse({ error: { message: 'Quota' } }, 429, { 'Retry-After': '2' }));
+      }
+      if (attempt === 2) {
+        return Promise.resolve(jsonResponse({ error: { message: 'Unavailable' } }, 503));
+      }
+      if (attempt === 3) {
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            const err = new Error('The operation was aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      }
+      // Attempt 4 (final attempt): also fails with 503 — must NOT fire onRetry.
+      return Promise.resolve(jsonResponse({ error: { message: 'Still unavailable' } }, 503));
+    }) as typeof fetch;
+
+    await assert.rejects(
+      () =>
+        resilientFetch(
+          'https://sheets.googleapis.com/v4/spreadsheets/s1',
+          'tok',
+          undefined,
+          {
+            timeoutMs: 25,
+            maxRetries: 3,
+            baseDelayMs: 100,
+            maxDelayMs: 5000,
+            maxTotalRetryMs: 15_000,
+            random: () => 0.5,
+            sleep: async () => undefined,
+            onRetry: (info) => {
+              events.push(info);
+            },
+          },
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof SheetsApiError);
+        assert.equal(err.status, 503);
+        return true;
+      },
+    );
+
+    assert.equal(attempt, 4);
+    assert.equal(events.length, 3);
+    assert.deepEqual(events[0], {
+      attempt: 2,
+      maxAttempts: 4,
+      delayMs: 2000,
+      reason: 'rate-limit',
+      status: 429,
+    });
+    assert.deepEqual(events[1], {
+      attempt: 3,
+      maxAttempts: 4,
+      delayMs: 150,
+      reason: 'server-error',
+      status: 503,
+    });
+    assert.deepEqual(events[2], {
+      attempt: 4,
+      maxAttempts: 4,
+      delayMs: 300,
+      reason: 'timeout',
+    });
+  });
+
+  it('driveApi forwards signal and onRetry through readAppPrefs and listAppTimesheets', async () => {
+    const controller = new AbortController();
+    const retries: RetryInfo[] = [];
+    let calls = 0;
+
+    globalThis.fetch = (async (_input: string | URL, init?: RequestInit) => {
+      calls += 1;
+      if (calls === 1) {
+        return jsonResponse({ error: { message: 'Rate limited' } }, 429, { 'Retry-After': '0' });
+      }
+      if (calls === 2) {
+        return jsonResponse({ files: [{ id: 'pref-1', name: 'employee-timesheet-prefs.json' }] });
+      }
+      if (calls === 3) {
+        return new Response(JSON.stringify({ sheetId: 'sheet-abc' }), { status: 200 });
+      }
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          const err = new Error('The operation was aborted');
+          err.name = 'AbortError';
+          reject(err);
+        });
+      });
+    }) as typeof fetch;
+
+    const prefs = await readAppPrefs('tok', {
+      signal: controller.signal,
+      onRetry: (info) => retries.push(info),
+    });
+    assert.deepEqual(prefs, { prefs: { sheetId: 'sheet-abc' }, fileId: 'pref-1' });
+    assert.equal(retries.length, 1);
+    assert.equal(retries[0]?.reason, 'rate-limit');
+
+    const listPromise = listAppTimesheets('tok', { signal: controller.signal });
+    controller.abort();
+    await assert.rejects(
+      () => listPromise,
+      (err: unknown) => isAbortError(err),
+    );
   });
 });

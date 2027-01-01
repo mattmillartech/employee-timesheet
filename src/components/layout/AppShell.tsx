@@ -8,7 +8,7 @@ export function AppShell({ children }: { children: ReactNode }): JSX.Element {
         Skip to content
       </a>
       <Header />
-      <main id="main" className="flex-1 w-full">
+      <main id="main" className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-6">
         {children}
       </main>
     </div>
