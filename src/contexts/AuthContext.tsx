@@ -696,7 +696,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
     [state, signIn, cancelSignIn, signOut, getAccountGeneration, getToken],
   );
 
-  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+  return <AuthContext value={value}>{children}</AuthContext>;
 }
 
 export function useAuth(): AuthContextValue {

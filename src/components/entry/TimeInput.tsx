@@ -1,9 +1,9 @@
 import {
-  forwardRef,
   useEffect,
   useRef,
   useState,
   type KeyboardEvent,
+  type Ref,
 } from 'react';
 import clsx from 'clsx';
 import { toast } from 'sonner';
@@ -29,12 +29,23 @@ export type TimeInputProps = {
   onAutoComplete?: () => void;
   /** Fired on Ctrl+Enter / Meta+Enter — handled at the row level to add another slot. */
   onCtrlEnter?: () => void;
+  ref?: Ref<HTMLInputElement>;
 };
 
-export const TimeInput = forwardRef<HTMLInputElement, TimeInputProps>(function TimeInput(
-  { value, onCommit, displayMode, placeholder, ariaLabel, className, disabled, onEnter, onEscape, onAutoComplete, onCtrlEnter },
+export function TimeInput({
+  value,
+  onCommit,
+  displayMode,
+  placeholder,
+  ariaLabel,
+  className,
+  disabled,
+  onEnter,
+  onEscape,
+  onAutoComplete,
+  onCtrlEnter,
   ref,
-) {
+}: TimeInputProps) {
   const [draft, setDraft] = useState<string>(value ? formatForDisplay(value, displayMode) : '');
   const [focused, setFocused] = useState(false);
   const lastCommittedRef = useRef<string>(value);
@@ -165,4 +176,4 @@ export const TimeInput = forwardRef<HTMLInputElement, TimeInputProps>(function T
       )}
     />
   );
-});
+}

@@ -521,7 +521,7 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
     ],
   );
 
-  return <SheetContext.Provider value={value}>{children}</SheetContext.Provider>;
+  return <SheetContext value={value}>{children}</SheetContext>;
 }
 
 export function useSheet(): SheetContextValue {
