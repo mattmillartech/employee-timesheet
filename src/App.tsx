@@ -111,40 +111,35 @@ export function App(): JSX.Element {
   const isInPlaceReauth =
     status === 'reauth-required' || (status === 'signing-in' && email !== null);
 
-  if (status !== 'signed-in' && !isInPlaceReauth) {
-    return (
-      <>
+  return (
+    <>
+      {status !== 'signed-in' && !isInPlaceReauth ? (
         <Suspense fallback={fullScreenLoadingFallback}>
           <LoginPage />
         </Suspense>
-        <Toaster position="top-right" richColors closeButton />
-      </>
-    );
-  }
-
-  return (
-    <>
-      <AppShell key={accountGeneration}>
-        {isInPlaceReauth ? (
-          <ReauthBanner
-            email={email}
-            isSigningIn={status === 'signing-in'}
-            error={error}
-            onSignIn={signIn}
-            onCancel={cancelSignIn}
-            onSignOut={signOut}
-          />
-        ) : null}
-        <Suspense fallback={routeLoadingFallback}>
-          <Routes>
-            <Route path="/" element={<DashboardPage />} />
-            <Route path="/entry" element={<EntryPage />} />
-            <Route path="/settings" element={<SettingsPage />} />
-            <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
-        </Suspense>
-      </AppShell>
-      <Toaster position="top-right" richColors closeButton />
+      ) : (
+        <AppShell key={accountGeneration}>
+          {isInPlaceReauth ? (
+            <ReauthBanner
+              email={email}
+              isSigningIn={status === 'signing-in'}
+              error={error}
+              onSignIn={signIn}
+              onCancel={cancelSignIn}
+              onSignOut={signOut}
+            />
+          ) : null}
+          <Suspense fallback={routeLoadingFallback}>
+            <Routes>
+              <Route path="/" element={<DashboardPage />} />
+              <Route path="/entry" element={<EntryPage />} />
+              <Route path="/settings" element={<SettingsPage />} />
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </Suspense>
+        </AppShell>
+      )}
+      <Toaster position="top-right" theme="system" richColors closeButton />
     </>
   );
 }

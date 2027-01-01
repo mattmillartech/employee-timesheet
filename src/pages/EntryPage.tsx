@@ -977,7 +977,7 @@ export function EntryPage(): JSX.Element {
 
   if (status !== 'ready') {
     return (
-      <section className="p-6">
+      <section>
         <p className="text-muted">Waiting on sheet data…</p>
       </section>
     );
@@ -985,7 +985,7 @@ export function EntryPage(): JSX.Element {
 
   if (activeEmployees.length === 0) {
     return (
-      <section className="p-6">
+      <section>
         <div className="rounded-md border border-border bg-surface p-4 text-sm">
           <p>
             No active employees. Add one in{' '}
@@ -1000,7 +1000,7 @@ export function EntryPage(): JSX.Element {
   }
 
   return (
-    <section className="p-6 max-w-6xl mx-auto space-y-5">
+    <section className="space-y-5">
       <header className="flex flex-wrap items-center gap-3">
         <EmployeeDropdown
           employees={activeEmployees}

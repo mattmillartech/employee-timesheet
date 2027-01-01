@@ -7,7 +7,7 @@ export function LoginPage(): JSX.Element {
   const configMissing = !ENV.googleClientId;
 
   return (
-    <main className="min-h-screen flex items-center justify-center bg-bg text-fg font-sans">
+    <main className="min-h-screen flex items-center justify-center bg-bg text-fg font-sans px-4">
       <div className="max-w-md w-full px-6 py-10 rounded-2xl bg-surface border border-border shadow-sm space-y-6">
         <header className="space-y-2">
           <h1 className="text-2xl font-semibold">Employee Timesheet</h1>
