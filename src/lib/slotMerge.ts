@@ -89,17 +89,58 @@ export function mergeSlots(
     if (row && isRowOf(local, row)) claim(local, row);
     else moved.push(local);
   }
+  const openByKey = new Map<string, Slot[]>();
+  const freshOrder = new Map<Slot, number>();
+  let order = 0;
+  for (const row of open) {
+    freshOrder.set(row, order++);
+    const key = slotKey(row);
+    const bucket = openByKey.get(key);
+    if (bucket) bucket.push(row);
+    else openByKey.set(key, [row]);
+  }
   for (const local of moved) {
-    const distance = (row: Slot): number => Math.abs(row.rowIndex! - local.rowIndex!);
-    const row = [...open]
-      .filter((r) => isRowOf(local, r))
-      .sort((a, b) => distance(a) - distance(b))[0];
-    if (row) claim(local, row);
+    const primaryKey = slotKey(base(local.slotId) ?? local);
+    const attempt = tried?.(local.slotId);
+    const attemptKey = attempt !== undefined ? slotKey(attempt) : undefined;
+    const buckets = [openByKey.get(primaryKey)];
+    if (attemptKey !== undefined && attemptKey !== primaryKey) {
+      buckets.push(openByKey.get(attemptKey));
+    }
+    let best: Slot | undefined;
+    let bestDist = Infinity;
+    let bestOrder = Infinity;
+    for (const bucket of buckets) {
+      if (!bucket) continue;
+      for (const row of bucket) {
+        if (!open.has(row)) continue;
+        const dist = Math.abs(row.rowIndex! - local.rowIndex!);
+        const rowOrder = freshOrder.get(row)!;
+        if (
+          best === undefined ||
+          dist < bestDist ||
+          (dist === bestDist && rowOrder < bestOrder)
+        ) {
+          best = row;
+          bestDist = dist;
+          bestOrder = rowOrder;
+        }
+      }
+    }
+    if (best) claim(local, best);
   }
   for (const one of sent) {
     const local = prev.find((s) => s.slotId === one.slotId && s.rowIndex === undefined);
-    const row = [...open].reverse().find((r) => slotKey(r) === slotKey(one) && r.end === one.end);
-    if (row && local) claim(local, row);
+    if (!local) continue;
+    const bucket = openByKey.get(slotKey(one));
+    if (!bucket) continue;
+    for (let i = bucket.length - 1; i >= 0; i--) {
+      const row = bucket[i];
+      if (row && open.has(row) && row.end === one.end) {
+        claim(local, row);
+        break;
+      }
+    }
   }
 
   const claimed = new Set([...localOf.values()].map((s) => s.slotId));

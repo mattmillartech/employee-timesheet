@@ -6,17 +6,23 @@ export type WeekNav = {
   weekDaysISO: string[];
   selectedDate: string;
   setSelectedDate: (iso: string) => void;
+  gotoDate: (iso: string) => void;
+  stepDay: (delta: number) => void;
   gotoPrevWeek: () => void;
   gotoNextWeek: () => void;
   gotoThisWeek: () => void;
 };
 
+function parseLocalISO(iso: string): Date {
+  const parts = iso.split('-').map(Number);
+  return new Date(parts[0] ?? 1970, (parts[1] ?? 1) - 1, parts[2] ?? 1);
+}
+
 export function useWeekNav(timezone: string, initialISO?: string): WeekNav {
   const todayDate = useMemo(() => nowInTimezone(timezone), [timezone]);
   const initialDate = useMemo(() => {
     if (!initialISO) return undefined;
-    const parts = initialISO.split('-').map(Number);
-    return new Date(parts[0] ?? 1970, (parts[1] ?? 1) - 1, parts[2] ?? 1);
+    return parseLocalISO(initialISO);
   }, [initialISO]);
 
   const [anchor, setAnchor] = useState<Date>(
@@ -42,22 +48,29 @@ export function useWeekNav(timezone: string, initialISO?: string): WeekNav {
     setSelectedDate(toISODate(initialDate));
   }, [initialDate]);
 
+  const gotoDate = useCallback((iso: string): void => {
+    const d = parseLocalISO(iso);
+    setAnchor(d);
+    setSelectedDate(toISODate(d));
+  }, []);
+
+  const stepDay = useCallback(
+    (delta: number): void => {
+      const d = addDays(parseLocalISO(selectedDate), delta);
+      setAnchor(d);
+      setSelectedDate(toISODate(d));
+    },
+    [selectedDate],
+  );
+
   const gotoPrevWeek = useCallback((): void => {
     setAnchor((prev) => addDays(prev, -7));
-    setSelectedDate((prev) => {
-      const parts = prev.split('-').map(Number);
-      const d = new Date(parts[0] ?? 1970, (parts[1] ?? 1) - 1, parts[2] ?? 1);
-      return toISODate(addDays(d, -7));
-    });
+    setSelectedDate((prev) => toISODate(addDays(parseLocalISO(prev), -7)));
   }, []);
 
   const gotoNextWeek = useCallback((): void => {
     setAnchor((prev) => addDays(prev, 7));
-    setSelectedDate((prev) => {
-      const parts = prev.split('-').map(Number);
-      const d = new Date(parts[0] ?? 1970, (parts[1] ?? 1) - 1, parts[2] ?? 1);
-      return toISODate(addDays(d, 7));
-    });
+    setSelectedDate((prev) => toISODate(addDays(parseLocalISO(prev), 7)));
   }, []);
 
   const gotoThisWeek = useCallback((): void => {
@@ -71,10 +84,12 @@ export function useWeekNav(timezone: string, initialISO?: string): WeekNav {
       weekDaysISO,
       selectedDate,
       setSelectedDate,
+      gotoDate,
+      stepDay,
       gotoPrevWeek,
       gotoNextWeek,
       gotoThisWeek,
     }),
-    [sunday, weekDaysISO, selectedDate, gotoPrevWeek, gotoNextWeek, gotoThisWeek],
+    [sunday, weekDaysISO, selectedDate, gotoDate, stepDay, gotoPrevWeek, gotoNextWeek, gotoThisWeek],
   );
 }

@@ -154,8 +154,8 @@ export const TimeInput = forwardRef<HTMLInputElement, TimeInputProps>(function T
       onKeyDown={handleKeyDown}
       className={clsx(
         'font-mono tabular-nums text-center rounded-md border bg-surface-2',
-        'px-2 py-1.5 text-sm',
-        is12h ? 'w-28' : 'w-24',
+        'px-1.5 sm:px-2 py-1.5 text-sm',
+        is12h ? 'w-[5.75rem] sm:w-28' : 'w-20 sm:w-24',
         'focus:outline-none focus:ring-2 focus:ring-primary/50 focus:border-primary',
         'disabled:opacity-50 disabled:cursor-not-allowed',
         !isValidHHMM(value) && value !== ''

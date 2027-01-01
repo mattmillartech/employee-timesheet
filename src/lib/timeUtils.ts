@@ -56,6 +56,20 @@ export function calculateHours(start: string, end: string, slotType: SlotType): 
   return slotType === 'break' ? -hours : hours;
 }
 
+/** True when both times are valid HH:MM and end is earlier than start (crosses midnight). */
+export function isOvernightSlot(start: string, end: string): boolean {
+  const s = parseHHMMToMinutes(start);
+  const e = parseHHMMToMinutes(end);
+  return s !== null && e !== null && e < s;
+}
+
+/** True when both times are valid HH:MM and identical (0.00h duration). */
+export function isZeroDurationSlot(start: string, end: string): boolean {
+  const s = parseHHMMToMinutes(start);
+  const e = parseHHMMToMinutes(end);
+  return s !== null && e !== null && s === e;
+}
+
 /**
  * User typed up to 4 digits — format as HH:MM as they type.
  *   "0"     → "0"
