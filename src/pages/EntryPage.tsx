@@ -1,12 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, type JSX } from 'react';
 import { toast } from 'sonner';
-import { ChevronLeft, ChevronRight, Calendar, RefreshCw } from 'lucide-react';
-import { useSearchParams } from 'react-router';
+import { ChevronLeft, ChevronRight, Calendar, Plus, RefreshCw } from 'lucide-react';
+import { Link, useNavigate, useSearchParams } from 'react-router';
 import { useAuth } from '@/contexts/AuthContext';
 import { useSheet } from '@/contexts/SheetContext';
 import { useSheetRunner } from '@/hooks/useSheetData';
+import { useCreateEmployee } from '@/hooks/useCreateEmployee';
 import { useWeekNav } from '@/hooks/useWeekNav';
+import { AddEmployeeModal } from '@/components/ui/AddEmployeeModal';
 import { EmployeeDropdown } from '@/components/ui/EmployeeDropdown';
+import { SheetStateGate } from '@/components/ui/SheetStateGate';
 import { WeekStrip } from '@/components/entry/WeekStrip';
 import { DayPanel } from '@/components/entry/DayPanel';
 import {
@@ -89,17 +92,15 @@ export function EntryPage(): JSX.Element {
   const { email: authEmail } = useAuth();
   const {
     sheetId,
+    employees = [],
     activeEmployees,
     settings,
-    status,
-    error: sheetError,
-    retryStatus: sheetRetryStatus,
-    cancelLoad: cancelSheetLoad,
-    retryLoad: retrySheetLoad,
     accountGeneration = 0,
     getAccountGeneration,
   } = useSheet();
   const run = useSheetRunner();
+  const navigate = useNavigate();
+  const createEmployee = useCreateEmployee();
   const [searchParams] = useSearchParams();
 
   const accountGenerationRef = useRef(accountGeneration);
@@ -116,6 +117,7 @@ export function EntryPage(): JSX.Element {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [retryStatus, setRetryStatus] = useState<RetryInfo | null>(null);
   const [pending, setPending] = useState<PendingMap>({});
+  const [addOpen, setAddOpen] = useState(false);
   const loadControllerRef = useRef<AbortController | null>(null);
 
   const requestedTab = (searchParams.get('employee') ?? '').trim();
@@ -1027,77 +1029,68 @@ export function EntryPage(): JSX.Element {
     [week.weekDaysISO, slotsByDate],
   );
 
+  const handleCreateEmployee = useCallback(
+    async (input: { displayName: string; tabName: string }): Promise<void> => {
+      await createEmployee(input);
+      setSelectedTab(input.tabName);
+    },
+    [createEmployee],
+  );
+
   const currentDaySlots = slotsByDate.get(week.selectedDate) ?? [];
-
-  if (status === 'error') {
-    return (
-      <section className="p-6">
-        <div role="alert" className="rounded-md border border-danger/40 bg-danger/10 p-4 text-sm space-y-3">
-          <div>
-            <p className="font-medium text-danger">Couldn't load sheet</p>
-            <p className="mt-1 text-fg/80">{sheetError}</p>
-          </div>
-          {retrySheetLoad ? (
-            <button
-              type="button"
-              onClick={retrySheetLoad}
-              className="inline-flex items-center gap-1.5 rounded-md border border-danger/40 bg-surface px-3 py-1.5 text-sm font-medium hover:bg-surface-2"
-            >
-              <RefreshCw className="w-4 h-4" aria-hidden />
-              <span>Retry</span>
-            </button>
-          ) : null}
-        </div>
-      </section>
-    );
-  }
-
-  if (status !== 'ready') {
-    return (
-      <section className="p-6 space-y-2">
-        <p className="text-muted">Waiting on sheet data…</p>
-        {sheetRetryStatus ? (
-          <div className="flex flex-wrap items-center gap-3 text-sm text-muted">
-            <span role="status">{formatRetryStatus(sheetRetryStatus)}</span>
-            {cancelSheetLoad ? (
-              <button
-                type="button"
-                onClick={cancelSheetLoad}
-                className="rounded-md border border-border bg-surface px-2.5 py-1 text-xs font-medium text-fg hover:bg-surface-2"
-              >
-                Cancel
-              </button>
-            ) : null}
-          </div>
-        ) : null}
-      </section>
-    );
-  }
 
   if (activeEmployees.length === 0) {
     return (
-      <section className="p-6">
-        <div className="rounded-md border border-border bg-surface p-4 text-sm">
-          <p>
-            No active employees. Add one in{' '}
-            <a href="/settings" className="text-primary underline-offset-2 hover:underline">
-              Settings
-            </a>
-            .
-          </p>
-        </div>
-      </section>
+      <SheetStateGate>
+        <section className="p-6 max-w-6xl mx-auto space-y-5">
+          <header className="flex flex-wrap items-center gap-3">
+            <EmployeeDropdown
+              employees={activeEmployees}
+              value={selectedTab}
+              onChange={setSelectedTab}
+              onAddEmployee={() => setAddOpen(true)}
+              onManage={() => void navigate('/settings')}
+            />
+          </header>
+          <div className="rounded-md border border-border bg-surface p-4 text-sm flex flex-wrap items-center justify-between gap-3">
+            <p>
+              No active employees yet. Add your first employee or manage the roster in{' '}
+              <Link to="/settings" className="text-primary underline-offset-2 hover:underline">
+                Settings
+              </Link>
+              .
+            </p>
+            <button
+              type="button"
+              onClick={() => setAddOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-md bg-primary text-primary-fg px-3 py-1.5 text-sm font-medium hover:opacity-90"
+            >
+              <Plus className="w-4 h-4" aria-hidden />
+              <span>Add Employee</span>
+            </button>
+          </div>
+          <AddEmployeeModal
+            open={addOpen}
+            onClose={() => setAddOpen(false)}
+            onCreate={handleCreateEmployee}
+            existing={employees}
+          />
+        </section>
+      </SheetStateGate>
     );
   }
 
   return (
-    <section className="p-6 max-w-6xl mx-auto space-y-5">
-      <header className="flex flex-wrap items-center gap-3">
-        <EmployeeDropdown
-          employees={activeEmployees}
-          value={selectedTab}
-          onChange={setSelectedTab}
-        />
+    <SheetStateGate>
+      <section className="p-6 max-w-6xl mx-auto space-y-5">
+        <header className="flex flex-wrap items-center gap-3">
+          <EmployeeDropdown
+            employees={activeEmployees}
+            value={selectedTab}
+            onChange={setSelectedTab}
+            onAddEmployee={() => setAddOpen(true)}
+            onManage={() => void navigate('/settings')}
+          />
         <div className="inline-flex items-center gap-1">
           <button
             type="button"
@@ -1276,6 +1269,13 @@ export function EntryPage(): JSX.Element {
           </li>
         </ul>
       </aside>
-    </section>
+      <AddEmployeeModal
+        open={addOpen}
+        onClose={() => setAddOpen(false)}
+        onCreate={handleCreateEmployee}
+        existing={employees}
+      />
+      </section>
+    </SheetStateGate>
   );
 }

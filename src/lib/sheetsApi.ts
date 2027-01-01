@@ -142,6 +142,42 @@ export async function fetchUserInfo(token: string): Promise<GoogleUserInfo> {
   });
 }
 
+const SHEETS_URL_ID_RE = /\/spreadsheets\/(?:u\/\d+\/)?d\/([a-zA-Z0-9-_]+)/;
+const RAW_SHEET_ID_RE = /^[a-zA-Z0-9-_]+$/;
+
+/**
+ * Extract a Google Sheets spreadsheet ID from either a full Google Sheets URL
+ * (e.g. `https://docs.google.com/spreadsheets/d/<ID>/edit#gid=0`) or a raw ID.
+ * Returns `null` if the input is empty or not a valid URL/ID.
+ */
+export function parseSheetId(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const urlMatch = SHEETS_URL_ID_RE.exec(trimmed);
+  if (urlMatch?.[1]) return urlMatch[1];
+  if (RAW_SHEET_ID_RE.test(trimmed)) return trimmed;
+  return null;
+}
+
+/**
+ * Lightweight access check for a spreadsheet ID before persisting it to
+ * localStorage or Drive preferences. Throws a normalized `SheetsApiError`
+ * if the sheet does not exist or the signed-in account lacks access.
+ */
+export async function verifySheetAccess(
+  sheetId: string,
+  token: string,
+  options?: ReadOptions,
+): Promise<void> {
+  const url = `${SHEETS_API_BASE}/${encodeURIComponent(sheetId)}?fields=spreadsheetId`;
+  await sheetsFetch<{ spreadsheetId?: string }>(
+    url,
+    token,
+    options?.signal ? { signal: options.signal } : undefined,
+    options?.onRetry,
+  );
+}
+
 /**
  * Create a fresh spreadsheet in the signed-in user's Drive, pre-populated with
  * a `_Config` tab + header row. Returns the new spreadsheet's ID.
@@ -390,17 +426,18 @@ export async function getEmployees(
   }
 
   const values = await readTab(sheetId, CONFIG_TAB_NAME, token, CONFIG_RANGE, options);
-  if (values.length <= 1) {
-    setInCache(key, []);
-    return [];
-  }
-  const rows = values.slice(1);
-  const list = rows
+  const list = parseEmployeesRows(values);
+  setInCache(key, list);
+  return list;
+}
+
+function parseEmployeesRows(values: RawRow[]): Employee[] {
+  if (values.length <= 1) return [];
+  return values
+    .slice(1)
     .map((row) => rowToEmployee(row))
     .filter((e): e is Employee => e !== null)
     .sort((a, b) => a.sortOrder - b.sortOrder);
-  setInCache(key, list);
-  return list;
 }
 
 function rowToEmployee(row: RawRow): Employee | null {
@@ -912,6 +949,14 @@ export async function ensureSettingsTab(
     return { ...DEFAULT_SETTINGS };
   }
 
+  return parseAndSyncSettingsRows(sheetId, existingRows, token);
+}
+
+async function parseAndSyncSettingsRows(
+  sheetId: string,
+  existingRows: RawRow[],
+  token: string,
+): Promise<AppSettings> {
   // Tab exists — merge missing keys.
   const existing = new Map<string, string>();
   for (let i = 1; i < existingRows.length; i++) {
@@ -937,6 +982,50 @@ export async function ensureSettingsTab(
       return v === '12h' || v === '24h' ? v : DEFAULT_DISPLAY_MODE;
     })(),
   };
+}
+
+/**
+ * Load `_Settings!A:B` and `_Config!A:E` in a single `values:batchGet` request
+ * for cold bootstrap and sheet switches. Populates the employees read cache.
+ *
+ * On HTTP 400 (e.g. a legacy or newly provisioned sheet missing `_Settings`),
+ * falls back to `ensureSettingsTab` + `getEmployees` so `_Settings` is created
+ * while real 400 errors (such as a missing `_Config` tab) still propagate.
+ */
+export async function loadSheetBootstrap(
+  sheetId: string,
+  token: string,
+  options?: ReadOptions,
+): Promise<{ settings: AppSettings; employees: Employee[] }> {
+  let batchResults: Awaited<ReturnType<typeof batchGetValues>>;
+  try {
+    batchResults = await batchGetValues(
+      sheetId,
+      [`${SETTINGS_TAB_NAME}!${SETTINGS_RANGE}`, `${CONFIG_TAB_NAME}!${CONFIG_RANGE}`],
+      token,
+      options,
+    );
+  } catch (err) {
+    if (!(err instanceof SheetsApiError && err.status === 400)) throw err;
+    const settings = await ensureSettingsTab(sheetId, token, options);
+    const employees = await getEmployees(sheetId, token, options);
+    return { settings, employees };
+  }
+
+  let settingsRows: RawRow[] | undefined;
+  let configRows: RawRow[] | undefined;
+  for (const { range, values } of batchResults) {
+    const tab = extractTabFromRange(range);
+    if (tab === SETTINGS_TAB_NAME) settingsRows = values;
+    else if (tab === CONFIG_TAB_NAME) configRows = values;
+  }
+  settingsRows ??= batchResults[0]?.values ?? [];
+  configRows ??= batchResults[1]?.values ?? [];
+
+  const settings = await parseAndSyncSettingsRows(sheetId, settingsRows, token);
+  const employees = parseEmployeesRows(configRows);
+  setInCache(cacheKey('employees', sheetId), employees);
+  return { settings, employees };
 }
 
 /**
