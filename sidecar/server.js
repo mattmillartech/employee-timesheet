@@ -120,11 +120,7 @@ const SlotsArray = z.array(SlotInput).min(1).max(200);
 // Delete keys are a strict subset of SlotInput — only the natural-key fields,
 // no times-to-write / hours / notes. Same HH:MM regex as the upsert path so
 // agents can't sneak in a malformed key that wouldn't match anything anyway.
-const DeleteKey = z.object({
-  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'date must be YYYY-MM-DD'),
-  slotType: z.enum(['work', 'break']),
-  start: z.string().regex(/^([01]\d|2[0-3]):([0-5]\d)$/, 'start must be HH:MM (24h)'),
-});
+const DeleteKey = SlotInput.pick({ date: true, slotType: true, start: true });
 const DeleteKeysArray = z.array(DeleteKey).min(1).max(200);
 
 // =====================
@@ -144,29 +140,10 @@ const EmployeeCreateInput = z.object({
   sortOrder: z.number().int().nonnegative().optional(),
 });
 
-const EmployeePatchInput = z
-  .object({
-    tabName: z
-      .string()
-      .regex(
-        /^[a-z0-9][a-z0-9-]{0,62}$/,
-        'tabName must be lowercase a-z0-9 + hyphens, start with alnum, ≤ 63 chars',
-      )
-      .optional(),
-    active: z.boolean().optional(),
-    displayName: z.string().min(1).max(120).optional(),
-    color: z.string().optional(),
-    sortOrder: z.number().int().nonnegative().optional(),
-  })
-  .refine(
-    (p) =>
-      p.tabName !== undefined ||
-      p.active !== undefined ||
-      p.displayName !== undefined ||
-      p.color !== undefined ||
-      p.sortOrder !== undefined,
-    { message: 'patch must include at least one of: tabName, active, displayName, color, sortOrder' },
-  );
+const EmployeePatchInput = EmployeeCreateInput.partial().refine(
+  (p) => Object.values(p).some((v) => v !== undefined),
+  { message: 'patch must include at least one of: tabName, active, displayName, color, sortOrder' },
+);
 
 const ReorderInput = z.object({
   orderedTabNames: z.array(z.string().min(1)).min(1).max(200),
@@ -183,79 +160,70 @@ app.get('/api/employees', async (req, res) => {
   }
 });
 
+function writeRoute(schema, mutexKey, handler, status = 200) {
+  return async (req, res) => {
+    const sheetId = requireSheetId(req, res);
+    if (!sheetId) return;
+    try {
+      const parsed = schema.safeParse(req.body);
+      if (!parsed.success) {
+        return res
+          .status(400)
+          .json({ error: 'invalid_body', issues: parsed.error.issues });
+      }
+      const body = await withMutex(mutexKey(sheetId, req), () =>
+        handler({ sheetId, data: parsed.data, req }),
+      );
+      res.status(status).json(body);
+    } catch (err) {
+      sendError(res, err);
+    }
+  };
+}
+
+const configMutexKey = (sheetId) => `${sheetId}:_Config`;
+const tabMutexKey = (sheetId, req) => `${sheetId}:${req.params.tabName}`;
+
 // POST /api/employees?sheetId=...
 // Body: { tabName, displayName, active?, color?, sortOrder? }
 // Creates the per-employee tab + appends a `_Config` row.
-app.post('/api/employees', async (req, res) => {
-  const sheetId = requireSheetId(req, res);
-  if (!sheetId) return;
-  try {
-    const parsed = EmployeeCreateInput.safeParse(req.body);
-    if (!parsed.success) {
-      return res
-        .status(400)
-        .json({ error: 'invalid_body', issues: parsed.error.issues });
-    }
-    const created = await withMutex(`${sheetId}:_Config`, () =>
-      createEmployee(sheetId, parsed.data, req.accessToken),
-    );
-    res.status(201).json(created);
-  } catch (err) {
-    sendError(res, err);
-  }
-});
+app.post(
+  '/api/employees',
+  writeRoute(
+    EmployeeCreateInput,
+    configMutexKey,
+    ({ sheetId, data, req }) => createEmployee(sheetId, data, req.accessToken),
+    201,
+  ),
+);
 
 // PATCH /api/employees/:tabName?sheetId=...
 // Body: { active?, displayName?, color?, sortOrder? }   (any subset)
 // Soft-delete is `{ active: false }`.
-app.patch('/api/employees/:tabName', async (req, res) => {
-  const sheetId = requireSheetId(req, res);
-  if (!sheetId) return;
-  const { tabName } = req.params;
-  try {
-    const parsed = EmployeePatchInput.safeParse(req.body);
-    if (!parsed.success) {
-      return res
-        .status(400)
-        .json({ error: 'invalid_body', issues: parsed.error.issues });
+app.patch(
+  '/api/employees/:tabName',
+  writeRoute(EmployeePatchInput, configMutexKey, ({ sheetId, data: patch, req }) => {
+    const { tabName } = req.params;
+    if (patch.tabName && patch.tabName !== tabName) {
+      // rename path — if displayName not supplied in this patch, renameEmployee preserves existing
+      return renameEmployee(sheetId, tabName, patch.tabName, patch.displayName, req.accessToken, patch);
     }
-    const patch = parsed.data;
-    const updated = await withMutex(`${sheetId}:_Config`, async () => {
-      if (patch.tabName && patch.tabName !== tabName) {
-        // rename path — if displayName not supplied in this patch, renameEmployee preserves existing
-        return renameEmployee(sheetId, tabName, patch.tabName, patch.displayName, req.accessToken, patch);
-      }
-      // fall back to regular update (displayName is also accepted here for non-rename edits)
-      return updateEmployee(sheetId, tabName, patch, req.accessToken);
-    });
-    res.json(updated);
-  } catch (err) {
-    sendError(res, err);
-  }
-});
+    // fall back to regular update (displayName is also accepted here for non-rename edits)
+    return updateEmployee(sheetId, tabName, patch, req.accessToken);
+  }),
+);
 
 // PUT /api/employees/order?sheetId=...
 // Body: { orderedTabNames: ["jane-smith", "john-doe", ...] }
 // Rewrites the `sortOrder` column to the supplied permutation. Tabs not
 // in the array are left untouched.
-app.put('/api/employees/order', async (req, res) => {
-  const sheetId = requireSheetId(req, res);
-  if (!sheetId) return;
-  try {
-    const parsed = ReorderInput.safeParse(req.body);
-    if (!parsed.success) {
-      return res
-        .status(400)
-        .json({ error: 'invalid_body', issues: parsed.error.issues });
-    }
-    const result = await withMutex(`${sheetId}:_Config`, () =>
-      reorderEmployees(sheetId, parsed.data.orderedTabNames, req.accessToken),
-    );
-    res.json({ ok: true, ...result });
-  } catch (err) {
-    sendError(res, err);
-  }
-});
+app.put(
+  '/api/employees/order',
+  writeRoute(ReorderInput, configMutexKey, async ({ sheetId, data, req }) => ({
+    ok: true,
+    ...(await reorderEmployees(sheetId, data.orderedTabNames, req.accessToken)),
+  })),
+);
 
 // GET /api/hours/:tabName?sheetId=...&weekStart=YYYY-MM-DD
 app.get('/api/hours/:tabName', async (req, res) => {
@@ -292,49 +260,25 @@ app.get('/api/weeks/:tabName', async (req, res) => {
 });
 
 // POST /api/hours/:tabName?sheetId=...
-app.post('/api/hours/:tabName', async (req, res) => {
-  const sheetId = requireSheetId(req, res);
-  if (!sheetId) return;
-  const { tabName } = req.params;
-  try {
-    const parsed = SlotsArray.safeParse(req.body);
-    if (!parsed.success) {
-      return res
-        .status(400)
-        .json({ error: 'invalid_body', issues: parsed.error.issues });
-    }
-    const result = await withMutex(`${sheetId}:${tabName}`, () =>
-      upsertSlots(sheetId, tabName, parsed.data, req.accessToken),
-    );
-    res.json({ ok: true, ...result });
-  } catch (err) {
-    sendError(res, err);
-  }
-});
+app.post(
+  '/api/hours/:tabName',
+  writeRoute(SlotsArray, tabMutexKey, async ({ sheetId, data, req }) => ({
+    ok: true,
+    ...(await upsertSlots(sheetId, req.params.tabName, data, req.accessToken)),
+  })),
+);
 
 // DELETE /api/hours/:tabName?sheetId=...
 // Body: [{ date, slotType, start }, ...]   — natural keys, same as the
 // dedup-on-upsert side. Returns { ok, deleted, missed }. Uses the same
 // per-(sheet,tab) mutex as POST so a delete can't race an in-flight upsert.
-app.delete('/api/hours/:tabName', async (req, res) => {
-  const sheetId = requireSheetId(req, res);
-  if (!sheetId) return;
-  const { tabName } = req.params;
-  try {
-    const parsed = DeleteKeysArray.safeParse(req.body);
-    if (!parsed.success) {
-      return res
-        .status(400)
-        .json({ error: 'invalid_body', issues: parsed.error.issues });
-    }
-    const result = await withMutex(`${sheetId}:${tabName}`, () =>
-      deleteSlots(sheetId, tabName, parsed.data, req.accessToken),
-    );
-    res.json({ ok: true, ...result });
-  } catch (err) {
-    sendError(res, err);
-  }
-});
+app.delete(
+  '/api/hours/:tabName',
+  writeRoute(DeleteKeysArray, tabMutexKey, async ({ sheetId, data, req }) => ({
+    ok: true,
+    ...(await deleteSlots(sheetId, req.params.tabName, data, req.accessToken)),
+  })),
+);
 
 app.use((_req, res) => {
   res.status(404).json({ error: 'not_found' });
