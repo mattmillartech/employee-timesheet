@@ -8,9 +8,12 @@ export function Header(): JSX.Element {
 
   return (
     <header className="sticky top-0 z-20 border-b border-border bg-surface/90 backdrop-blur">
-      <div className="max-w-6xl mx-auto px-4 py-3 flex items-center gap-6">
+      <div className="max-w-6xl mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center gap-x-6 gap-y-2">
         <h1 className="text-lg font-semibold tracking-tight">Timesheet</h1>
-        <nav className="flex items-center gap-1 text-sm" aria-label="Primary">
+        <nav
+          className="order-3 sm:order-none w-full sm:w-auto flex items-center gap-1 text-sm"
+          aria-label="Primary"
+        >
           {[
             { to: '/', label: 'Dashboard' },
             { to: '/entry', label: 'Entry' },

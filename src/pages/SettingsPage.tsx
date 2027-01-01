@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState, type JSX } from 'react';
 import { toast } from 'sonner';
-import { FileSpreadsheet, ExternalLink, Plus } from 'lucide-react';
+import { Check, Copy, FileSpreadsheet, ExternalLink, Plus } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
 import { useSheet } from '@/contexts/SheetContext';
 import { isAccountSwitchedError, useSheetRunner } from '@/hooks/useSheetData';
 import { AddEmployeeModal } from '@/components/ui/AddEmployeeModal';
+import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { EditEmployeeModal } from '@/components/ui/EditEmployeeModal';
 import { SettingsPanel } from '@/components/ui/SettingsPanel';
 import {
@@ -16,7 +17,7 @@ import {
 } from '@/lib/sheetsApi';
 import { translateError } from '@/lib/errorMessages';
 import { UI_COPY } from '@/lib/uiCopy';
-import type { Employee } from '@/types';
+import type { DisplayMode, Employee } from '@/types';
 
 const COMMON_TIMEZONES = [
   'America/Toronto',
@@ -55,11 +56,15 @@ export function SettingsPage(): JSX.Element {
     }
   }, [sheetId]);
   const [savingTz, setSavingTz] = useState(false);
+  const [savingDisplayMode, setSavingDisplayMode] = useState(false);
+  const [togglingTabs, setTogglingTabs] = useState<Set<string>>(() => new Set());
   const [addOpen, setAddOpen] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   const [editingEmployee, setEditingEmployee] = useState<Employee | null>(null);
   const [dashboardBusy, setDashboardBusy] = useState(false);
   const [creatingSheet, setCreatingSheet] = useState(false);
+  const [createSheetConfirmOpen, setCreateSheetConfirmOpen] = useState(false);
+  const [copiedSheetId, setCopiedSheetId] = useState(false);
 
   const syncDashboardTab = async (activeList: readonly Employee[]): Promise<void> => {
     try {
@@ -134,8 +139,13 @@ export function SettingsPage(): JSX.Element {
 
   const handleToggleActive = async (tabName: string, nextActive: boolean): Promise<void> => {
     const target = employees.find((e) => e.tabName === tabName);
-    if (!target) return;
+    if (!target || togglingTabs.has(tabName)) return;
     const updated: Employee = { ...target, active: nextActive };
+    setTogglingTabs((prev) => {
+      const next = new Set(prev);
+      next.add(tabName);
+      return next;
+    });
     try {
       await run((t) => updateEmployee(sheetId, updated, t));
       toast.success(nextActive ? `${target.displayName} active` : `${target.displayName} hidden`);
@@ -146,7 +156,14 @@ export function SettingsPage(): JSX.Element {
           .filter((e) => e.active),
       );
     } catch (err) {
+      if (isAccountSwitchedError(err)) return;
       toast.error(translateError(err, 'sheet'));
+    } finally {
+      setTogglingTabs((prev) => {
+        const next = new Set(prev);
+        next.delete(tabName);
+        return next;
+      });
     }
   };
 
@@ -156,17 +173,24 @@ export function SettingsPage(): JSX.Element {
       await setTimezone(tz);
       toast.success(`Timezone set to ${tz}`);
     } catch (err) {
+      if (isAccountSwitchedError(err)) return;
       toast.error(translateError(err, 'sheet'));
     } finally {
       setSavingTz(false);
     }
   };
 
-  const handleDisplayModeChange = async (mode: '24h' | '12h'): Promise<void> => {
+  const handleDisplayModeChange = async (mode: DisplayMode): Promise<void> => {
+    if (savingDisplayMode || mode === settings.displayMode) return;
+    setSavingDisplayMode(true);
     try {
       await setDisplayMode(mode);
+      toast.success(`Time display set to ${mode}`);
     } catch (err) {
+      if (isAccountSwitchedError(err)) return;
       toast.error(translateError(err, 'sheet'));
+    } finally {
+      setSavingDisplayMode(false);
     }
   };
 
@@ -183,12 +207,26 @@ export function SettingsPage(): JSX.Element {
     }
   };
 
-  const handleCreateNewSheet = async (): Promise<void> => {
-    if (
-      !window.confirm(
-        `This will create a brand-new Google Sheet in ${email}'s Drive and switch the app to use it. Your current sheet stays untouched — you can always paste its ID back below to return to it. Continue?`,
-      )
-    ) return;
+  const handleCreateNewSheet = (): void => {
+    setCopiedSheetId(false);
+    setCreateSheetConfirmOpen(true);
+  };
+
+  const handleCopyCurrentSheetId = async (): Promise<void> => {
+    if (!sheetId) return;
+    try {
+      await navigator.clipboard.writeText(sheetId);
+      setCopiedSheetId(true);
+      toast.success('Current sheet ID copied to clipboard.');
+    } catch (err) {
+      toast.error(
+        `Couldn't copy sheet ID: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  };
+
+  const handleConfirmCreateNewSheet = async (): Promise<void> => {
+    setCreateSheetConfirmOpen(false);
     setCreatingSheet(true);
     try {
       const newId = await createNewSheetForUser();
@@ -203,7 +241,7 @@ export function SettingsPage(): JSX.Element {
   };
 
   return (
-    <section className="p-6 max-w-3xl space-y-8">
+    <section className="max-w-3xl space-y-8">
       <header>
         <h2 className="text-xl font-semibold">Settings</h2>
         <p className="text-muted text-sm">
@@ -219,6 +257,7 @@ export function SettingsPage(): JSX.Element {
           onToggleActive={handleToggleActive}
           onAddEmployee={() => setAddOpen(true)}
           onEditEmployee={handleEditEmployee}
+          busyTabs={togglingTabs}
         />
       </div>
 
@@ -269,7 +308,7 @@ export function SettingsPage(): JSX.Element {
               type="button"
               onClick={() => setSheetId(sheetIdDraft.trim())}
               disabled={!sheetIdDraft.trim() || sheetIdDraft.trim() === sheetId}
-              className="rounded-md bg-primary text-primary-fg px-4 py-2 text-sm font-medium disabled:opacity-50"
+              className="rounded-md bg-primary text-primary-fg px-4 py-2 text-sm font-medium hover:opacity-95 disabled:opacity-50 transition-opacity"
             >
               Use this sheet
             </button>
@@ -283,9 +322,9 @@ export function SettingsPage(): JSX.Element {
         <div className="flex flex-wrap gap-2 pt-1">
           <button
             type="button"
-            onClick={() => void handleCreateNewSheet()}
+            onClick={handleCreateNewSheet}
             disabled={creatingSheet}
-            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface-2 px-3 py-1.5 text-sm hover:bg-border disabled:opacity-60"
+            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface-2 px-3 py-2 text-sm hover:bg-border disabled:opacity-60"
           >
             <Plus className="w-4 h-4" aria-hidden />
             <span>{creatingSheet ? 'Creating…' : 'Create a new sheet in my Drive'}</span>
@@ -295,7 +334,7 @@ export function SettingsPage(): JSX.Element {
             onClick={() => void handleInitDashboard()}
             disabled={dashboardBusy}
             title={UI_COPY.syncSummary.tooltip}
-            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface-2 px-3 py-1.5 text-sm hover:bg-border disabled:opacity-60"
+            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface-2 px-3 py-2 text-sm hover:bg-border disabled:opacity-60"
           >
             <FileSpreadsheet className="w-4 h-4" aria-hidden />
             <span>{dashboardBusy ? UI_COPY.syncSummary.busyLabel : UI_COPY.syncSummary.label}</span>
@@ -334,14 +373,21 @@ export function SettingsPage(): JSX.Element {
         </div>
 
         <div className="space-y-2">
-          <label className="text-sm font-medium">Time display</label>
-          <div className="inline-flex rounded-md border border-border overflow-hidden" role="group">
+          <span id="time-display-label" className="block text-sm font-medium">
+            Time display
+          </span>
+          <div
+            className="inline-flex rounded-md border border-border overflow-hidden"
+            role="group"
+            aria-labelledby="time-display-label"
+          >
             {(['24h', '12h'] as const).map((mode) => (
               <button
                 key={mode}
                 type="button"
+                disabled={savingDisplayMode}
                 onClick={() => void handleDisplayModeChange(mode)}
-                className={`px-4 py-2 text-sm ${
+                className={`px-4 py-2 text-sm disabled:opacity-60 disabled:cursor-not-allowed ${
                   settings.displayMode === mode
                     ? 'bg-primary text-primary-fg'
                     : 'bg-surface-2 text-fg hover:bg-border'
@@ -375,6 +421,42 @@ export function SettingsPage(): JSX.Element {
         onSave={handleSaveEmployee}
         existing={employees}
       />
+
+      <ConfirmDialog
+        open={createSheetConfirmOpen}
+        title="Create a new Google Sheet?"
+        description={`This will create a brand-new Google Sheet in ${email ?? 'your'}'s Drive and switch the app to use it. Your current sheet stays untouched — you can paste its ID back into Settings at any time to return to it.`}
+        confirmLabel="Create new sheet"
+        confirmBusy={creatingSheet}
+        onConfirm={() => void handleConfirmCreateNewSheet()}
+        onCancel={() => setCreateSheetConfirmOpen(false)}
+      >
+        {sheetId ? (
+          <div className="rounded-md border border-border bg-surface-2 p-3 space-y-1.5">
+            <p className="text-xs text-muted">Current sheet ID</p>
+            <div className="flex items-center justify-between gap-2">
+              <code className="font-mono text-xs truncate">{sheetId}</code>
+              <button
+                type="button"
+                onClick={() => void handleCopyCurrentSheetId()}
+                className="inline-flex items-center gap-1 rounded-md border border-border bg-surface px-2.5 py-1 text-xs font-medium hover:bg-border shrink-0"
+              >
+                {copiedSheetId ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-success" aria-hidden />
+                    <span>Copied</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" aria-hidden />
+                    <span>Copy ID</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        ) : null}
+      </ConfirmDialog>
     </section>
   );
 }
