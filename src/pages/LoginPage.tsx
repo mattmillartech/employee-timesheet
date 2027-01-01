@@ -3,7 +3,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { ENV } from '@/lib/constants';
 
 export function LoginPage(): JSX.Element {
-  const { status, error, signIn } = useAuth();
+  const { status, error, signIn, cancelSignIn } = useAuth();
   const configMissing = !ENV.googleClientId;
 
   return (
@@ -25,14 +25,26 @@ export function LoginPage(): JSX.Element {
           </div>
         ) : null}
 
-        <button
-          type="button"
-          onClick={signIn}
-          disabled={status === 'signing-in' || configMissing}
-          className="w-full inline-flex items-center justify-center gap-2 rounded-md bg-primary text-primary-fg px-4 py-2.5 font-medium hover:opacity-95 disabled:opacity-50 disabled:cursor-not-allowed transition-opacity"
-        >
-          {status === 'signing-in' ? 'Opening Google sign-in…' : 'Sign in with Google'}
-        </button>
+        <div className="space-y-2">
+          <button
+            type="button"
+            onClick={signIn}
+            disabled={status === 'signing-in' || configMissing}
+            className="w-full inline-flex items-center justify-center gap-2 rounded-md bg-primary text-primary-fg px-4 py-2.5 font-medium hover:opacity-95 disabled:opacity-50 disabled:cursor-not-allowed transition-opacity"
+          >
+            {status === 'signing-in' ? 'Opening Google sign-in…' : 'Sign in with Google'}
+          </button>
+
+          {status === 'signing-in' ? (
+            <button
+              type="button"
+              onClick={cancelSignIn}
+              className="w-full inline-flex items-center justify-center rounded-md border border-border bg-surface-2 text-fg px-4 py-2 text-sm font-medium hover:bg-border transition-colors"
+            >
+              Cancel
+            </button>
+          ) : null}
+        </div>
 
         {status === 'unauthorized' ? (
           <div className="p-4 rounded-md border border-danger/40 bg-danger/10 text-sm">
@@ -53,7 +65,9 @@ export function LoginPage(): JSX.Element {
 
         {status === 'signed-out' && error ? (
           <div className="p-4 rounded-md border border-accent/40 bg-accent/10 text-sm">
-            <p className="font-medium text-accent">Session expired</p>
+            <p className="font-medium text-accent">
+              {error.toLowerCase().includes('expired') ? 'Session expired' : 'Sign-in cancelled'}
+            </p>
             <p className="mt-1 text-fg/80 break-words">{error}</p>
           </div>
         ) : null}
