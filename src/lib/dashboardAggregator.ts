@@ -10,6 +10,7 @@ import {
   toISODate,
 } from './dateUtils';
 import { format } from 'date-fns';
+import { parseHHMMToMinutes } from './timeUtils';
 import type {
   DashboardScope,
   Employee,
@@ -45,6 +46,8 @@ export type EmployeeDailyDetail = {
   breakHours: number;
   /** True when at least one break slot exists for this day. */
   hasBreak: boolean;
+  /** True when at least one slot exists for this day. */
+  hasEntries: boolean;
 };
 
 /** Week view model: one row per employee, 7 day cells with start/end/total. */
@@ -145,7 +148,9 @@ function aggregateWeek(input: AggregatorInput): WeekView {
       totalHours: 0,
       breakHours: 0,
       hasBreak: false,
+      hasEntries: false,
     }));
+    const latestEndMinutes: number[] = Array.from({ length: daysISO.length }, () => -1);
 
     for (let i = 0; i < slots.length; i++) {
       const s = slots[i];
@@ -156,13 +161,29 @@ function aggregateWeek(input: AggregatorInput): WeekView {
       const cell = cells[dayIdx];
       if (!cell) continue;
 
+      cell.hasEntries = true;
       cell.totalHours += s.hours;
       if (s.slotType === 'work') {
         if (s.start && (cell.earliestStart === null || s.start < cell.earliestStart)) {
           cell.earliestStart = s.start;
         }
-        if (s.end && (cell.latestEnd === null || s.end > cell.latestEnd)) {
-          cell.latestEnd = s.end;
+        if (s.end) {
+          const endMin = parseHHMMToMinutes(s.end);
+          if (endMin !== null) {
+            const startMin = s.start ? parseHHMMToMinutes(s.start) : null;
+            const adjustedEndMin =
+              startMin !== null && endMin < startMin ? endMin + 1440 : endMin;
+            const curLatest = latestEndMinutes[dayIdx] ?? -1;
+            if (cell.latestEnd === null || adjustedEndMin > curLatest) {
+              latestEndMinutes[dayIdx] = adjustedEndMin;
+              cell.latestEnd = s.end;
+            }
+          } else if (
+            cell.latestEnd === null ||
+            (latestEndMinutes[dayIdx] === -1 && s.end > cell.latestEnd)
+          ) {
+            cell.latestEnd = s.end;
+          }
         }
       } else if (s.slotType === 'break') {
         cell.breakHours += Math.abs(s.hours);

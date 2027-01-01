@@ -53,7 +53,7 @@ export function WeekViewTable({ view, displayMode, onCellClick }: WeekViewTableP
                 {row.employee.displayName}
               </th>
               {row.cells.map((cell) => {
-                const hasData = cell.totalHours !== 0;
+                const hasData = cell.hasEntries;
                 return (
                   <td
                     key={cell.date}
