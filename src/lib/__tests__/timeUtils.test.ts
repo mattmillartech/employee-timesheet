@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   autoFormat4Digit,
+  calculateHours,
   formatForDisplay,
+  isOvernightSlot,
+  isZeroDurationSlot,
   normalizeStoredTime,
   normalizeTimeInput,
   parse12HourTime,
@@ -118,6 +121,35 @@ describe('timeUtils', () => {
       expect(normalizeStoredTime('11:45 PM')).toBe('23:45');
       expect(normalizeStoredTime('0:30 AM')).toBe('0:30 AM');
       expect(normalizeStoredTime('13:00 PM')).toBe('13:00 PM');
+    });
+  });
+
+  describe('overnight, zero-duration, and calculateHours', () => {
+    it('detects overnight slots when end is earlier than start', () => {
+      expect(isOvernightSlot('22:00', '06:00')).toBe(true);
+      expect(isOvernightSlot('23:30', '00:15')).toBe(true);
+      expect(isOvernightSlot('07:00', '15:00')).toBe(false);
+      expect(isOvernightSlot('09:00', '09:00')).toBe(false);
+      expect(isOvernightSlot('', '06:00')).toBe(false);
+      expect(isOvernightSlot('22:00', '')).toBe(false);
+    });
+
+    it('detects zero-duration slots when start and end are identical valid HH:MM', () => {
+      expect(isZeroDurationSlot('09:00', '09:00')).toBe(true);
+      expect(isZeroDurationSlot('00:00', '00:00')).toBe(true);
+      expect(isZeroDurationSlot('07:00', '15:00')).toBe(false);
+      expect(isZeroDurationSlot('22:00', '06:00')).toBe(false);
+      expect(isZeroDurationSlot('', '')).toBe(false);
+      expect(isZeroDurationSlot('invalid', 'invalid')).toBe(false);
+    });
+
+    it('preserves exact calculateHours results for normal, overnight, break, and equal-time slots', () => {
+      expect(calculateHours('07:00', '15:00', 'work')).toBe(8);
+      expect(calculateHours('22:00', '06:00', 'work')).toBe(8);
+      expect(calculateHours('12:00', '12:30', 'break')).toBe(-0.5);
+      expect(calculateHours('23:30', '00:30', 'break')).toBe(-1);
+      expect(calculateHours('09:00', '09:00', 'work')).toBe(0);
+      expect(calculateHours('09:00', '09:00', 'break')).toBe(-0);
     });
   });
 });
