@@ -1,12 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   appendRows,
+  clearReadCache,
   createEmployeeTab,
   deleteRow,
+  getEmployees,
   invalidateSheetIdCache,
+  loadSheetBootstrap,
   parseUpdatedRangeStartRow,
   readEmployeeSlots,
   renameEmployee,
+  SheetsApiError,
 } from '../sheetsApi';
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -213,5 +217,190 @@ describe('sheetsApi appendRows & deleteRow caching', () => {
     );
     const lastBatchBody = JSON.parse(String(batchCalls[batchCalls.length - 1]?.[1]?.body));
     expect(lastBatchBody.requests[0].deleteDimension.range.sheetId).toBe(11);
+  });
+});
+
+describe('loadSheetBootstrap', () => {
+  const fetchMock = vi.fn<typeof fetch>();
+
+  beforeEach(() => {
+    fetchMock.mockReset();
+    vi.stubGlobal('fetch', fetchMock);
+    clearReadCache();
+    invalidateSheetIdCache();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('makes 1 values:batchGet request for _Settings!A:B and _Config!A:E and populates employees cache', async () => {
+    const sheetId = 'sheet-boot-1';
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        valueRanges: [
+          {
+            range: '_Settings!A1:B10',
+            values: [
+              ['key', 'value'],
+              ['timezone', 'America/Los_Angeles'],
+              ['displayMode', '12h'],
+            ],
+          },
+          {
+            range: '_Config!A1:E10',
+            values: [
+              ['tabName', 'displayName', 'active', 'color', 'sortOrder'],
+              ['bob', 'Bob', 'FALSE', '#10b981', '2'],
+              ['alice', 'Alice', 'TRUE', '#3b82f6', '1'],
+            ],
+          },
+        ],
+      }),
+    );
+
+    const result = await loadSheetBootstrap(sheetId, 'tok');
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const requestUrl = String(fetchMock.mock.calls[0]?.[0]);
+    expect(requestUrl).toContain(`/spreadsheets/${sheetId}/values:batchGet?`);
+    expect(requestUrl).toContain(`ranges=${encodeURIComponent('_Settings!A:B')}`);
+    expect(requestUrl).toContain(`ranges=${encodeURIComponent('_Config!A:E')}`);
+
+    expect(result.settings).toEqual({
+      timezone: 'America/Los_Angeles',
+      displayMode: '12h',
+    });
+    expect(result.employees).toEqual([
+      { tabName: 'alice', displayName: 'Alice', active: true, color: '#3b82f6', sortOrder: 1 },
+      { tabName: 'bob', displayName: 'Bob', active: false, color: '#10b981', sortOrder: 2 },
+    ]);
+
+    // Subsequent getEmployees call should hit readCache without issuing another fetch
+    const cached = await getEmployees(sheetId, 'tok');
+    expect(cached).toEqual(result.employees);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('appends missing default setting keys when _Settings omits them', async () => {
+    const sheetId = 'sheet-boot-defaults';
+    fetchMock
+      .mockResolvedValueOnce(
+        jsonResponse({
+          valueRanges: [
+            {
+              range: '_Settings!A1:B10',
+              values: [
+                ['key', 'value'],
+                ['timezone', 'Europe/London'],
+              ],
+            },
+            {
+              range: '_Config!A1:E10',
+              values: [['tabName', 'displayName', 'active', 'color', 'sortOrder']],
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse({ updates: { updatedRange: '_Settings!A3:B3' } }));
+
+    const result = await loadSheetBootstrap(sheetId, 'tok');
+
+    expect(result.settings).toEqual({
+      timezone: 'Europe/London',
+      displayMode: '24h',
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const appendUrl = String(fetchMock.mock.calls[1]?.[0]);
+    expect(appendUrl).toContain(`${encodeURIComponent('_Settings!A:B')}:append`);
+    const appendBody = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body));
+    expect(appendBody.values).toEqual([['displayMode', '24h']]);
+  });
+
+  it('handles HTTP 400 on a missing _Settings tab via tab-creation fallback and returns defaults + employees', async () => {
+    const sheetId = 'sheet-boot-legacy';
+    let settingsCreated = false;
+
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+
+      if (url.includes('/values:batchGet')) {
+        return jsonResponse({ error: { message: 'Unable to parse range: _Settings!A:B' } }, 400);
+      }
+      if (url.includes(encodeURIComponent('_Settings!A:B')) && method === 'GET') {
+        if (!settingsCreated) {
+          return jsonResponse({ error: { message: 'Unable to parse range: _Settings!A:B' } }, 400);
+        }
+        return jsonResponse({ values: [['key', 'value']] });
+      }
+      if (url.includes(':batchUpdate') && method === 'POST') {
+        settingsCreated = true;
+        return jsonResponse({});
+      }
+      if (url.includes(encodeURIComponent('_Settings!A1:B1')) && method === 'PUT') {
+        return jsonResponse({});
+      }
+      if (url.includes(encodeURIComponent('_Settings!A:B')) && url.includes(':append')) {
+        return jsonResponse({ updates: { updatedRange: '_Settings!A2:B3' } });
+      }
+      if (url.includes(encodeURIComponent('_Config!A:E')) && method === 'GET') {
+        return jsonResponse({
+          values: [
+            ['tabName', 'displayName', 'active', 'color', 'sortOrder'],
+            ['alice', 'Alice', 'TRUE', '#3b82f6', '1'],
+          ],
+        });
+      }
+      return jsonResponse({});
+    });
+
+    const result = await loadSheetBootstrap(sheetId, 'tok');
+
+    expect(settingsCreated).toBe(true);
+    expect(result.settings).toEqual({
+      timezone: 'America/Toronto',
+      displayMode: '24h',
+    });
+    expect(result.employees).toEqual([
+      { tabName: 'alice', displayName: 'Alice', active: true, color: '#3b82f6', sortOrder: 1 },
+    ]);
+  });
+
+  it('propagates HTTP 400 when _Config is missing after fallback', async () => {
+    const sheetId = 'sheet-boot-missing-config';
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.includes('/values:batchGet')) {
+        return jsonResponse({ error: { message: 'Unable to parse range: _Config!A:E' } }, 400);
+      }
+      if (url.includes(encodeURIComponent('_Settings!A:B')) && method === 'GET') {
+        return jsonResponse({
+          values: [
+            ['key', 'value'],
+            ['timezone', 'America/Toronto'],
+            ['displayMode', '24h'],
+          ],
+        });
+      }
+      if (url.includes(encodeURIComponent('_Config!A:E')) && method === 'GET') {
+        return jsonResponse({ error: { message: 'Unable to parse range: _Config!A:E' } }, 400);
+      }
+      return jsonResponse({});
+    });
+
+    await expect(loadSheetBootstrap(sheetId, 'tok')).rejects.toMatchObject({
+      name: 'SheetsApiError',
+      status: 400,
+    });
+  });
+
+  it('propagates non-400 errors (e.g. 403) immediately without fallback', async () => {
+    const sheetId = 'sheet-boot-403';
+    fetchMock.mockResolvedValueOnce(jsonResponse({ error: { message: 'Forbidden' } }, 403));
+
+    await expect(loadSheetBootstrap(sheetId, 'tok')).rejects.toBeInstanceOf(SheetsApiError);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

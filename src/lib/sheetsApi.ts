@@ -373,17 +373,18 @@ export async function getEmployees(
   }
 
   const values = await readTab(sheetId, CONFIG_TAB_NAME, token, CONFIG_RANGE);
-  if (values.length <= 1) {
-    setInCache(key, []);
-    return [];
-  }
-  const rows = values.slice(1);
-  const list = rows
+  const list = parseEmployeesRows(values);
+  setInCache(key, list);
+  return list;
+}
+
+function parseEmployeesRows(values: RawRow[]): Employee[] {
+  if (values.length <= 1) return [];
+  return values
+    .slice(1)
     .map((row) => rowToEmployee(row))
     .filter((e): e is Employee => e !== null)
     .sort((a, b) => a.sortOrder - b.sortOrder);
-  setInCache(key, list);
-  return list;
 }
 
 function rowToEmployee(row: RawRow): Employee | null {
@@ -894,6 +895,14 @@ export async function ensureSettingsTab(
     return { ...DEFAULT_SETTINGS };
   }
 
+  return parseAndSyncSettingsRows(sheetId, existingRows, token);
+}
+
+async function parseAndSyncSettingsRows(
+  sheetId: string,
+  existingRows: RawRow[],
+  token: string,
+): Promise<AppSettings> {
   // Tab exists — merge missing keys.
   const existing = new Map<string, string>();
   for (let i = 1; i < existingRows.length; i++) {
@@ -919,6 +928,48 @@ export async function ensureSettingsTab(
       return v === '12h' || v === '24h' ? v : DEFAULT_DISPLAY_MODE;
     })(),
   };
+}
+
+/**
+ * Load `_Settings!A:B` and `_Config!A:E` in a single `values:batchGet` request
+ * for cold bootstrap and sheet switches. Populates the employees read cache.
+ *
+ * On HTTP 400 (e.g. a legacy or newly provisioned sheet missing `_Settings`),
+ * falls back to `ensureSettingsTab` + `getEmployees` so `_Settings` is created
+ * while real 400 errors (such as a missing `_Config` tab) still propagate.
+ */
+export async function loadSheetBootstrap(
+  sheetId: string,
+  token: string,
+): Promise<{ settings: AppSettings; employees: Employee[] }> {
+  let batchResults: Awaited<ReturnType<typeof batchGetValues>>;
+  try {
+    batchResults = await batchGetValues(
+      sheetId,
+      [`${SETTINGS_TAB_NAME}!${SETTINGS_RANGE}`, `${CONFIG_TAB_NAME}!${CONFIG_RANGE}`],
+      token,
+    );
+  } catch (err) {
+    if (!(err instanceof SheetsApiError && err.status === 400)) throw err;
+    const settings = await ensureSettingsTab(sheetId, token);
+    const employees = await getEmployees(sheetId, token);
+    return { settings, employees };
+  }
+
+  let settingsRows: RawRow[] | undefined;
+  let configRows: RawRow[] | undefined;
+  for (const { range, values } of batchResults) {
+    const tab = extractTabFromRange(range);
+    if (tab === SETTINGS_TAB_NAME) settingsRows = values;
+    else if (tab === CONFIG_TAB_NAME) configRows = values;
+  }
+  settingsRows ??= batchResults[0]?.values ?? [];
+  configRows ??= batchResults[1]?.values ?? [];
+
+  const settings = await parseAndSyncSettingsRows(sheetId, settingsRows, token);
+  const employees = parseEmployeesRows(configRows);
+  setInCache(cacheKey('employees', sheetId), employees);
+  return { settings, employees };
 }
 
 /**

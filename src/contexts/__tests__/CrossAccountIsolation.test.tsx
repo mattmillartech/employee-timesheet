@@ -38,6 +38,11 @@ vi.mock('@/lib/sheetsApi', async (importOriginal) => {
     fetchUserInfo: (...args: unknown[]) => mockFetchUserInfo(...args),
     ensureSettingsTab: (...args: unknown[]) => mockEnsureSettingsTab(...args),
     getEmployees: (...args: unknown[]) => mockGetEmployees(...args),
+    loadSheetBootstrap: async (sheetId: string, token: string) => {
+      const settings = await mockEnsureSettingsTab(sheetId, token);
+      const employees = await mockGetEmployees(sheetId, token);
+      return { settings, employees };
+    },
     readEmployeeSlots: (...args: unknown[]) => mockReadEmployeeSlots(...args),
     readEmployeeSlotsBatch: (...args: unknown[]) => mockReadEmployeeSlotsBatch(...args),
     readEmployeeRow: (...args: unknown[]) => mockReadEmployeeRow(...args),

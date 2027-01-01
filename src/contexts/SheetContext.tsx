@@ -23,9 +23,10 @@ import {
 import {
   clearReadCache,
   createTimesheetSpreadsheet,
-  ensureSettingsTab,
   getEmployees,
   invalidateSheetIdCache,
+  loadSheetBootstrap,
+  SheetsApiError,
   writeAppSetting,
 } from '@/lib/sheetsApi';
 import { listAppTimesheets, readAppPrefs, writeAppPrefs } from '@/lib/driveApi';
@@ -198,17 +199,19 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
       latestRequestedRef.current?.generation === forGeneration;
 
     const loadPromise = (async () => {
-      // Retry transient failures (cold sidecar, Google token not yet warm on
-      // first paint, Sheets API hiccup) before surfacing an error. These
-      // transients — not a hard failure — are what made the dashboard load
-      // empty / stick on "Waiting on sheet data" until a manual refresh (#1).
+      // Retry non-SheetsApiError transient failures (e.g. Google token not yet
+      // warm on first paint) before surfacing an error. SheetsApiError responses
+      // are either deterministic 4xx (400/403/404), 401 already retried with
+      // token refresh by useSheetRunner, or 429/5xx/timeout/network errors
+      // already retried by resilientFetch — fail fast without compounding them.
+      const maxAttempts = 3;
       let lastErr: unknown = null;
-      for (let attempt = 0; attempt < 3; attempt += 1) {
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         if (!isCurrent()) return;
         try {
-          const appSettings = await run((t) => ensureSettingsTab(id, t));
-          if (!isCurrent()) return;
-          const list = await run((t) => getEmployees(id, t));
+          const { settings: appSettings, employees: list } = await run((t) =>
+            loadSheetBootstrap(id, t),
+          );
           if (!isCurrent()) return;
           setSettings(appSettings);
           setEmployees(list);
@@ -219,7 +222,10 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
         } catch (err) {
           if (isAccountSwitchedError(err) || !isCurrent()) return;
           lastErr = err;
-          await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+          if (err instanceof SheetsApiError) break;
+          if (attempt + 1 < maxAttempts) {
+            await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+          }
         }
       }
       if (!isCurrent()) return;
@@ -462,10 +468,18 @@ export function SheetProvider({ children }: { children: ReactNode }): JSX.Elemen
     if (authStatus !== 'signed-in') return;
     if (!sheetId) return;
     if (resolvedGenerationRef.current !== accountGeneration) return;
-    // Skip if the bootstrap (or an explicit setSheetId) already loaded this
-    // exact sheet — avoids a redundant double-fetch. Still fires when the user
-    // switches to a different sheet (loadedRef !== sheetId).
-    if (loadedRef.current === sheetId && loadedEmailRef.current === emailRef.current) return;
+    // Skip if the bootstrap (or an explicit setSheetId) already loaded or
+    // attempted this exact sheet for the current account generation — avoids a
+    // redundant double-fetch when loadAllFor completes (or fails fast) before
+    // React commits setSheetIdState. Still fires when the user switches to a
+    // different sheet.
+    if (
+      (loadedRef.current === sheetId && loadedEmailRef.current === emailRef.current) ||
+      (latestRequestedRef.current?.sheetId === sheetId &&
+        latestRequestedRef.current?.generation === accountGeneration)
+    ) {
+      return;
+    }
     void loadAll();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sheetId, authStatus, accountGeneration]);
