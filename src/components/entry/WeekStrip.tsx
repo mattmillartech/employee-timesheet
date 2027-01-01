@@ -41,11 +41,12 @@ export function WeekStrip({
     >
       {days.map((d, i) => {
         const iso = toISODate(d);
-        const total = (slotsByDate.get(iso) ?? []).reduce((sum, s) => sum + s.hours, 0);
+        const daySlots = slotsByDate.get(iso) ?? [];
+        const total = daySlots.reduce((sum, s) => sum + s.hours, 0);
         const errorCount = errorsByDate?.get(iso) ?? 0;
         const hasErrors = errorCount > 0;
         const isSelected = iso === selectedDate;
-        const hasEntries = total !== 0;
+        const hasEntries = total !== 0 || daySlots.some((s) => s.rowIndex !== undefined);
         const dayLabel = DAY_ABBREVIATIONS[i];
         const dateNum = format(d, 'd');
         const errorLabel =
