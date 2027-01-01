@@ -174,6 +174,14 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
     }
   }, []);
 
+  const clearSession = useCallback((): void => {
+    tokenRef.current = null;
+    tokenExpiresAtRef.current = null;
+    emailRef.current = null;
+    clearStoredSession();
+    resetEntryDraftStore();
+  }, []);
+
   const clearActiveRequest = useCallback((req: ActiveTokenRequest): void => {
     if (req.timeoutId !== null) {
       window.clearTimeout(req.timeoutId);
@@ -320,6 +328,32 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
     [abandonActiveRequest, clearActiveRequest, initTokenClient],
   );
 
+  const runSilentRefresh = useCallback(
+    async (isCancelled: () => boolean): Promise<void> => {
+      if (isCancelled()) return;
+      const startGeneration = accountGenerationRef.current;
+      const startSignInAttempt = signInAttemptIdRef.current;
+      try {
+        await requestToken('');
+        if (
+          isCancelled() ||
+          accountGenerationRef.current !== startGeneration ||
+          signInAttemptIdRef.current !== startSignInAttempt
+        ) {
+          return;
+        }
+        persistCurrent();
+        setState((prev) => ({ ...prev, expiresAt: tokenExpiresAtRef.current }));
+      } catch {
+        // Silent refresh failed (Google session ended, consent revoked,
+        // third-party cookies blocked, etc.). Leave the user "optimistically
+        // signed in" — call-driven getToken handles the unrecoverable case
+        // by requesting re-authentication with a "Session expired" hint.
+      }
+    },
+    [requestToken, persistCurrent],
+  );
+
   const completeSignIn = useCallback(
     async (token: string, expiresAt: number, attemptId: number): Promise<void> => {
       if (signInAttemptIdRef.current !== attemptId) return;
@@ -337,11 +371,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
           window.google.accounts.oauth2.revoke(token, () => undefined);
         }
         accountGenerationRef.current += 1;
-        tokenRef.current = null;
-        tokenExpiresAtRef.current = null;
-        emailRef.current = null;
-        clearStoredSession();
-        resetEntryDraftStore();
+        clearSession();
         setState({
           status: 'unauthorized',
           email,
@@ -370,7 +400,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
         accountGeneration: accountGenerationRef.current,
       });
     },
-    [persistCurrent],
+    [persistCurrent, clearSession],
   );
 
   const signIn = useCallback((): void => {
@@ -456,11 +486,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
     if (token && window.google) {
       window.google.accounts.oauth2.revoke(token, () => undefined);
     }
-    tokenRef.current = null;
-    tokenExpiresAtRef.current = null;
-    emailRef.current = null;
-    clearStoredSession();
-    resetEntryDraftStore();
+    clearSession();
     setState({
       status: 'signed-out',
       email: null,
@@ -468,7 +494,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
       error: null,
       accountGeneration: accountGenerationRef.current,
     });
-  }, [abandonActiveRequest]);
+  }, [abandonActiveRequest, clearSession]);
 
   const getToken = useCallback(
     async ({ forceRefresh = false }: { forceRefresh?: boolean } = {}): Promise<string> => {
@@ -581,28 +607,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
     // up on the next API call via getToken's existing refresh path.
     const stillValid = stored.expiresAt - TOKEN_EXPIRY_BUFFER_MS > Date.now();
     if (!stillValid) {
-      const startGeneration = accountGenerationRef.current;
-      const startSignInAttempt = signInAttemptIdRef.current;
-      void (async () => {
-        try {
-          await requestToken('');
-          if (
-            cancelled ||
-            accountGenerationRef.current !== startGeneration ||
-            signInAttemptIdRef.current !== startSignInAttempt
-          ) {
-            return;
-          }
-          persistCurrent();
-          setState((prev) => ({ ...prev, expiresAt: tokenExpiresAtRef.current }));
-        } catch {
-          // Silent refresh failed (Google session ended, consent revoked,
-          // third-party cookies blocked, etc.). Leave the user "optimistically
-          // signed in" — getToken will retry on the next API call and surface
-          // a useful error if it really can't refresh. Forcing them out here
-          // is the loop the user explicitly asked us to break.
-        }
-      })();
+      void runSilentRefresh(() => cancelled);
     }
     return () => {
       cancelled = true;
@@ -627,33 +632,12 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
     let cancelled = false;
     let timer: number | undefined;
 
-    const refresh = async (): Promise<void> => {
-      if (cancelled) return;
-      const startGeneration = accountGenerationRef.current;
-      const startSignInAttempt = signInAttemptIdRef.current;
-      try {
-        await requestToken('');
-        if (
-          cancelled ||
-          accountGenerationRef.current !== startGeneration ||
-          signInAttemptIdRef.current !== startSignInAttempt
-        ) {
-          return;
-        }
-        persistCurrent();
-        setState((prev) => ({ ...prev, expiresAt: tokenExpiresAtRef.current }));
-      } catch {
-        // Swallow — call-driven getToken handles the unrecoverable case
-        // by bouncing the user to LoginPage with a "Session expired" hint.
-      }
-    };
-
     const schedule = (): void => {
       if (timer !== undefined) window.clearTimeout(timer);
       if (document.visibilityState !== 'visible') return;
       const delay = Math.max(0, expiresAt - TOKEN_PROACTIVE_REFRESH_MS - Date.now());
       timer = window.setTimeout(() => {
-        void refresh();
+        void runSilentRefresh(() => cancelled);
       }, delay);
     };
 
@@ -665,7 +649,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
       // If the token already crossed the proactive window while we were
       // hidden, refresh now; otherwise re-arm the timer for the remainder.
       if (expiresAt - TOKEN_PROACTIVE_REFRESH_MS <= Date.now()) {
-        void refresh();
+        void runSilentRefresh(() => cancelled);
       } else {
         schedule();
       }
@@ -679,7 +663,7 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
       if (timer !== undefined) window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [state.status, state.expiresAt, requestToken, persistCurrent]);
+  }, [state.status, state.expiresAt, runSilentRefresh]);
 
   useEffect(() => {
     return () => {
